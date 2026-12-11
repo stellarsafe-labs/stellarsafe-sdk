@@ -66,7 +66,7 @@
     "test:e2e": "STELLARSAFE_INTEGRATION=1 STELLARSAFE_E2E=1 vitest run test/integration/lifecycle.e2e.test.ts"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.4.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "publishConfig": {
     "access": "public",
