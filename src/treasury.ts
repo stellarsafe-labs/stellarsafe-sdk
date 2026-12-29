@@ -17,6 +17,7 @@ import {
   encodeAction,
 } from "./codec.js";
 import { ContractError, SimulationError, StellarSafeError, ValidationError } from "./errors.js";
+import { GovernanceProposals } from "./governance.js";
 import { LIMITS, validateAction } from "./policy.js";
 import type { RoleMask } from "./roles.js";
 import type { TransactionSigner } from "./signer.js";
@@ -104,13 +105,18 @@ const decodeVoid = (): void => undefined;
  * Use {@link connect} for a signer-bound variant whose writes sign and submit
  * immediately.
  */
-export class TreasuryClient {
+export class TreasuryClient extends GovernanceProposals<
+  { readonly proposer: Address },
+  PreparedTransaction<bigint>
+> {
   /** @internal */
   constructor(
     private readonly pipeline: TransactionPipeline,
     /** Treasury contract address (`C…`). */
     readonly contractId: Address,
-  ) {}
+  ) {
+    super();
+  }
 
   // -------------------------------------------------------------------------
   // Reads
@@ -373,11 +379,12 @@ export class TreasuryClient {
   // -------------------------------------------------------------------------
 
   /**
-   * Propose any action. Caller must be a proposer.
+   * Propose any action. Caller must be a proposer. For a single governance
+   * action the `propose…` helpers, such as {@link proposeSetBudget}, are shorter.
    *
    * @returns prepared transaction whose result is the new proposal id.
    */
-  async propose(
+  override async propose(
     params: ProposalOptions & { proposer: Address; action: KnownAction },
     opts?: WriteOptions,
   ): Promise<PreparedTransaction<bigint>> {
@@ -666,14 +673,16 @@ function proposalArgs({ ttl, metadataHash }: ProposalOptions): xdr.ScVal[] {
  * A {@link TreasuryClient} bound to a signer. Write methods sign and submit
  * immediately and resolve once the transaction is confirmed.
  */
-export class ConnectedTreasury {
+export class ConnectedTreasury extends GovernanceProposals<object, TransactionResult<bigint>> {
   /** @internal */
   constructor(
     /** The underlying unbound client, for reads. */
     readonly client: TreasuryClient,
     readonly signer: TransactionSigner,
     private readonly submitOptions: SubmitOptions = {},
-  ) {}
+  ) {
+    super();
+  }
 
   get contractId(): Address {
     return this.client.contractId;
@@ -683,7 +692,7 @@ export class ConnectedTreasury {
     return this.signer.address;
   }
 
-  propose(
+  override propose(
     params: ProposalOptions & { action: KnownAction },
     opts?: WriteOptions,
   ): Promise<TransactionResult<bigint>> {

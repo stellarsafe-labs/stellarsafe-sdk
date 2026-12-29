@@ -61,6 +61,7 @@ export type {
   StellarSafeEventWithMeta,
 } from "./events.js";
 export { decodeEvent, EVENT_TYPES, eventTopicFilter } from "./events.js";
+export { GovernanceProposals } from "./governance.js";
 export type { NetworkConfig, NetworkName } from "./networks.js";
 export { NETWORKS } from "./networks.js";
 export {
