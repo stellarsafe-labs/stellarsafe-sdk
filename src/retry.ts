@@ -24,7 +24,8 @@ const TRANSIENT_CODES = new Set([
 ]);
 
 /**
- * Heuristic for errors worth retrying: network failures, timeouts, 429 and 5xx.
+ * Heuristic for errors worth retrying: network failures, timeouts, 429, 5xx and
+ * an RPC server that is too busy.
  * Errors from the SDK itself (validation, contract errors) are never retried.
  */
 export function isTransientError(err: unknown): boolean {
@@ -36,10 +37,13 @@ export function isTransientError(err: unknown): boolean {
     response?: { status?: unknown };
     cause?: unknown;
     name?: unknown;
+    message?: unknown;
   };
   const status = typeof e.status === "number" ? e.status : e.response?.status;
   if (typeof status === "number") return TRANSIENT_STATUS.has(status);
   if (typeof e.code === "string" && TRANSIENT_CODES.has(e.code)) return true;
+  // JSON-RPC errors arrive with HTTP 200, e.g. -32004 "preflight queue full; retry later".
+  if (typeof e.code === "number" && /retry later/i.test(String(e.message))) return true;
   if (e.name === "TimeoutError") return true;
   // fetch() network failures surface as TypeError with the real error in `cause`.
   if (e.name === "TypeError" && e.cause !== undefined) return isTransientError(e.cause);

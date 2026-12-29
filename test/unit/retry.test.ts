@@ -9,6 +9,8 @@ describe("isTransientError", () => {
     [{ response: { status: 400 } }, false],
     [{ code: "ECONNRESET" }, true],
     [{ name: "TimeoutError" }, true],
+    [{ code: -32004, message: "preflight queue full; retry later" }, true],
+    [{ code: -32602, message: "invalid parameters" }, false],
     [Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }), true],
     [new TypeError("x is not a function"), false],
     [new StellarSafeError("RPC_ERROR", "x"), false],
