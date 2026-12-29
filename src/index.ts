@@ -64,7 +64,20 @@ export { decodeEvent, EVENT_TYPES, eventTopicFilter } from "./events.js";
 export { GovernanceProposals } from "./governance.js";
 export type { NetworkConfig, NetworkName } from "./networks.js";
 export { NETWORKS } from "./networks.js";
+export type {
+  BudgetWindow,
+  CheckExecutionContext,
+  CheckPaymentContext,
+  PolicyViolation,
+} from "./policy.js";
 export {
+  actionDelay,
+  budgetWindow,
+  canApprove,
+  canCancel,
+  checkExecution,
+  checkPayment,
+  countedApprovers,
   LIMITS,
   requiredApprovals,
   validateAction,
