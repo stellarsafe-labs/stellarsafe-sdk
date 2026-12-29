@@ -23,19 +23,22 @@ try {
   })) {
     const at = `[ledger ${event.meta.ledger}]`;
     switch (event.type) {
-      case "proposed":
-        console.log(
-          at,
-          `#${event.data.proposalId} proposed: ${formatAmount(event.data.amount)} → ${event.data.recipient}`,
-        );
+      case "proposal_created": {
+        const { proposalId, action } = event.data;
+        const what =
+          action.type === "Payment"
+            ? `pay ${formatAmount(action.amount)} to ${action.to}`
+            : action.type;
+        console.log(at, `#${proposalId} proposed: ${what}`);
         break;
-      case "approved":
+      }
+      case "proposal_approved":
         console.log(
           at,
           `#${event.data.proposalId} approved by ${event.data.approver} (${event.data.approvals})`,
         );
         break;
-      case "executed":
+      case "proposal_executed":
         console.log(at, `#${event.data.proposalId} executed, tx ${event.meta.txHash}`);
         break;
       default:

@@ -4,7 +4,7 @@
  *   STELLARSAFE_TREASURY_ID=C… npm run test:integration
  */
 import { describe, expect, it } from "vitest";
-import { getProposalState, StellarSafeClient } from "../../src/index.js";
+import { hasRole, StellarSafeClient } from "../../src/index.js";
 
 const treasuryId = process.env.STELLARSAFE_TREASURY_ID;
 
@@ -25,14 +25,13 @@ describe.skipIf(!treasuryId)("testnet treasury", () => {
 
   it("decodes a full snapshot", async () => {
     const snap = await safe.getSnapshot();
-    expect(snap.members.length).toBeGreaterThan(0);
-    expect(snap.members.some((m) => m.role === "Admin")).toBe(true);
-    expect(snap.policy.version).toBeGreaterThan(0);
-    const { closeTime } = await client.getLedgerTime();
-    for (const p of snap.pendingProposals) {
-      expect(["pending", "ready", "stale", "expired"]).toContain(
-        getProposalState(p, closeTime, snap.policy.version),
-      );
+    for (const role of ["Proposer", "Approver", "Executor"] as const) {
+      expect(snap.members.some((m) => hasRole(m.roles, role))).toBe(true);
+    }
+    expect(snap.assets).toHaveLength(snap.balances.length);
+    for (const p of snap.recentProposals) {
+      const state = await safe.getProposalState(p.id);
+      if (p.status !== "Pending") expect(state.status).toBe(p.status);
     }
   });
 
@@ -43,6 +42,7 @@ describe.skipIf(!treasuryId)("testnet treasury", () => {
       startLedger: Math.max(1, sequence - 100_000),
       limit: 50,
     });
+    expect(page.scanned).toBe(page.events.length);
     for (const e of page.events) expect(e.meta.contractId).toBe(treasuryId);
   });
 });

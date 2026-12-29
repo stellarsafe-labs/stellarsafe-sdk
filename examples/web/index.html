@@ -33,9 +33,8 @@
           <label>Token contract <input name="token" placeholder="C…" required /></label>
           <label>Recipient <input name="recipient" placeholder="G… or C…" required /></label>
           <label>Amount <input name="amount" placeholder="10.5" required inputmode="decimal" /></label>
-          <label>Department <input name="department" list="departments" placeholder="ops" required /></label>
-          <datalist id="departments"></datalist>
-          <label>Memo <input name="memo" maxlength="256" value="Wallet example payment" /></label>
+          <label>Department <input name="department" type="number" min="0" value="1" required /></label>
+          <label>Description (only its hash goes on-chain) <input name="description" value="Wallet example payment" /></label>
           <label>Expires in (hours) <input name="hours" type="number" min="1" value="24" required /></label>
           <button type="submit">Review proposal</button>
         </form>

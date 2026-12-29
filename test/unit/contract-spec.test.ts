@@ -1,245 +1,233 @@
 /**
  * Conformance between the SDK and the compiled contract.
  *
- * Reads the interface spec embedded in test/fixtures/stellarsafe_treasury.wasm
- * (the real contract build) and checks that every SDK call names a real
- * function and encodes each argument exactly as the contract's types demand,
- * that the SDK's encoders for return types match the contract's structs, and
- * that error codes and events line up. Any drift between the two repositories
- * fails here, offline.
+ * Works from the interface spec embedded in the released wasm pinned by
+ * contract.lock.json. It covers every function, type, error and event in the
+ * spec, in both directions: anything the contract has and the SDK does not
+ * know (or the reverse) fails here, offline.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { contract, type xdr } from "@stellar/stellar-sdk";
+import type { xdr } from "@stellar/stellar-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseLock } from "../../scripts/sync-contract-wasm.js";
-import { enc, encodeMember } from "../../src/codec.js";
 import {
+  dec,
+  decodeBudget,
+  decodeBudgetInit,
+  decodePeriod,
+  enc,
+  encodeBudget,
+  encodePeriod,
+  PERIOD_TYPES,
+  PROPOSAL_STATUSES,
+} from "../../src/codec.js";
+import {
+  ACTION_TYPES,
   ContractErrorCode,
+  decodeAction,
+  decodeAssetPolicy,
+  decodeBudgetStatus,
+  decodeConfig,
+  decodeEvent,
+  decodeMembers,
+  decodePaymentTimelock,
+  decodeProposal,
+  decodeProposalState,
   EVENT_TYPES,
-  encodePolicy,
+  encodeAction,
+  encodeAssetPolicy,
+  encodeBudgetStatus,
+  encodeConfig,
+  encodeInitConfig,
+  encodeMembers,
+  encodePaymentTimelock,
   encodeProposal,
-  encodeTreasuryConfig,
-  keypairSigner,
+  encodeProposalState,
   StellarSafeClient,
 } from "../../src/index.js";
-import { type FakeRpc, fakeRpc, VOID } from "../helpers/fake-rpc.js";
+import { type FakeRpc, fakeRpc } from "../helpers/fake-rpc.js";
 import {
-  ADMIN,
   APPROVER,
-  makePolicy,
-  makeProposal,
-  NOW,
+  EXECUTOR,
+  GUARDIAN,
+  HASH,
+  makeInit,
   PROPOSER,
   RECIPIENT,
   TREASURY_ID,
   USDC,
 } from "../helpers/fixtures.js";
+import {
+  conforms,
+  events,
+  okType,
+  sampleEvents,
+  samples,
+  spec,
+  type TypeDef,
+  udt,
+  udts,
+  WASM,
+} from "../helpers/spec.js";
 
-const spec = contract.Spec.fromWasm(
-  new Uint8Array(readFileSync(new URL("../fixtures/stellarsafe_treasury.wasm", import.meta.url))),
-);
+const camel = (s: string) => s.replace(/_(.)/g, (_, c: string) => c.toUpperCase());
+const udtType = (name: string) => ({ type: "scSpecTypeUdt", udt: { name } }) as unknown as TypeDef;
+const names = (xs: Iterable<string>) => [...xs].sort();
 
-type TypeDef = xdr.ScSpecTypeDef;
-
-function udt(name: string): xdr.ScSpecEntry {
-  const entry = spec.entries.find(
-    (e) =>
-      (e.type === "scSpecEntryUdtStructV0" && e.udtStructV0.name.toString() === name) ||
-      (e.type === "scSpecEntryUdtUnionV0" && e.udtUnionV0.name.toString() === name),
-  );
-  if (!entry) throw new Error(`spec has no type ${name}`);
-  return entry;
-}
-
-const PRIMITIVES: Partial<Record<TypeDef["type"], xdr.ScVal["type"]>> = {
-  scSpecTypeAddress: "scvAddress",
-  scSpecTypeU32: "scvU32",
-  scSpecTypeU64: "scvU64",
-  scSpecTypeI128: "scvI128",
-  scSpecTypeBool: "scvBool",
-  scSpecTypeString: "scvString",
-  scSpecTypeSymbol: "scvSymbol",
-  scSpecTypeBytes: "scvBytes",
+/** How the SDK reads and writes each contract type. */
+const CODECS: Record<string, (v: xdr.ScVal) => xdr.ScVal> = {
+  Action: (v) => encodeAction(decodeAction(v)),
+  // These three only occur inside other types, so read them back out of one.
+  Payment: (v) => at(CODECS.Action?.(enc.variant("Payment", v)), 1),
+  ApprovalTier: (v) => {
+    const policy = enc.struct({ max_amount: enc.i128(1n), tiers: enc.vec([v], (t) => t) });
+    return at(field(CODECS.AssetPolicy?.(policy), "tiers"), 0);
+  },
+  BudgetInit: (v) => {
+    const init = encodeInitConfig(makeInit({ budgets: [decodeBudgetInit(v, "budget")] }));
+    return at(field(init, "budgets"), 0);
+  },
+  AssetPolicy: (v) => encodeAssetPolicy(decodeAssetPolicy(v)),
+  Budget: (v) => encodeBudget(decodeBudget(v)),
+  BudgetStatus: (v) => encodeBudgetStatus(decodeBudgetStatus(v)),
+  Config: (v) => encodeConfig(decodeConfig(v)),
+  InitConfig: () => encodeInitConfig(makeInit()), // write-only: checked with `conforms`
+  PaymentTimelock: (v) => encodePaymentTimelock(decodePaymentTimelock(v)),
+  Period: (v) => encodePeriod(decodePeriod(v)),
+  Proposal: (v) => encodeProposal(decodeProposal(v)),
+  ProposalState: (v) => encodeProposalState(decodeProposalState(v)),
+  ProposalStatus: (v) => v, // checked against PROPOSAL_STATUSES below
 };
 
-/** Assert `val` is a valid encoding of spec type `type`, recursively. */
-function conforms(val: xdr.ScVal, type: TypeDef, path: string): void {
-  const primitive = PRIMITIVES[type.type];
-  if (primitive) {
-    expect(val.type, path).toBe(primitive);
-    return;
-  }
-  switch (type.type) {
-    case "scSpecTypeVoid":
-      expect(val.type, path).toBe("scvVoid");
-      return;
-    case "scSpecTypeOption":
-      if (val.type !== "scvVoid") conforms(val, type.option.valueType, path);
-      return;
-    case "scSpecTypeVec":
-      expect(val.type, path).toBe("scvVec");
-      if (val.type === "scvVec") {
-        (val.vec ?? []).forEach((v, i) => {
-          conforms(v, type.vec.elementType, `${path}[${i}]`);
-        });
-      }
-      return;
-    case "scSpecTypeUdt": {
-      const entry = udt(type.udt.name.toString());
-      if (entry.type === "scSpecEntryUdtStructV0") {
-        expect(val.type, path).toBe("scvMap");
-        if (val.type !== "scvMap") return;
-        const fields = entry.udtStructV0.fields;
-        const keys = (val.map ?? []).map((e) =>
-          e.key.type === "scvSymbol" ? e.key.sym.toString() : "?",
-        );
-        expect(keys, `${path} fields`).toEqual(fields.map((f) => f.name.toString()).sort());
-        for (const f of fields) {
-          const entryVal = val.map?.find(
-            (e) => e.key.type === "scvSymbol" && e.key.sym.toString() === f.name.toString(),
-          )?.val;
-          if (entryVal) conforms(entryVal, f.type, `${path}.${f.name.toString()}`);
-        }
-        return;
-      }
-      if (entry.type === "scSpecEntryUdtUnionV0") {
-        expect(val.type, path).toBe("scvVec");
-        if (val.type !== "scvVec") return;
-        const [tag, ...rest] = val.vec ?? [];
-        const name = tag?.type === "scvSymbol" ? tag.sym.toString() : "";
-        const c = entry.udtUnionV0.cases.find(
-          (x) =>
-            (x.type === "scSpecUdtUnionCaseVoidV0"
-              ? x.voidCase.name
-              : x.tupleCase.name
-            ).toString() === name,
-        );
-        expect(c, `${path}: unknown variant ${name}`).toBeDefined();
-        if (c?.type === "scSpecUdtUnionCaseTupleV0") {
-          c.tupleCase.type.forEach((t, i) => {
-            conforms(rest[i] as xdr.ScVal, t, `${path}.${name}[${i}]`);
-          });
-        } else {
-          expect(rest, path).toEqual([]);
-        }
-        return;
-      }
-      throw new Error(`unsupported udt kind at ${path}`);
-    }
-    default:
-      throw new Error(`unsupported spec type ${type.type} at ${path}`);
-  }
+function at(v: xdr.ScVal | undefined, index: number): xdr.ScVal {
+  return (v?.type === "scvVec" ? v.vec?.[index] : undefined) as xdr.ScVal;
 }
 
-function okType(fn: string): TypeDef {
-  const out = spec.getFunc(fn).outputs[0];
-  if (!out) throw new Error(`${fn} has no output`);
-  return out.type === "scSpecTypeResult" ? out.result.okType : out;
+function field(v: xdr.ScVal | undefined, name: string): xdr.ScVal {
+  const entries = v?.type === "scvMap" ? (v.map ?? []) : [];
+  return entries.find((e) => e.key.type === "scvSymbol" && e.key.sym.toString() === name)
+    ?.val as xdr.ScVal;
 }
 
 describe("contract interface conformance", () => {
-  it("uses the recorded contract build", () => {
-    const wasm = readFileSync(new URL("../fixtures/stellarsafe_treasury.wasm", import.meta.url));
+  it("uses the pinned contract release", () => {
     const lock = parseLock(
       readFileSync(new URL("../../contract.lock.json", import.meta.url), "utf8"),
     );
-    expect(createHash("sha256").update(wasm).digest("hex")).toBe(lock.wasm.sha256);
+    expect(createHash("sha256").update(WASM).digest("hex")).toBe(lock.wasm.sha256);
   });
 
   it("error codes match the contract exactly", () => {
     const fromWasm = Object.fromEntries(spec.errorCases().map((e) => [e.name.toString(), e.value]));
-    expect(fromWasm).toEqual(ContractErrorCode);
+    expect(ContractErrorCode).toEqual(fromWasm);
   });
 
-  it("every contract event is decodable by the SDK", () => {
-    const events = spec.entries
-      .filter((e) => e.type === "scSpecEntryEventV0")
-      .map((e) => (e.type === "scSpecEntryEventV0" ? e.eventV0.prefixTopics.map(String) : []));
-    expect(events.every((topics) => topics[0] === "stellarsafe")).toBe(true);
-    expect(events.map((t) => t[1]).sort()).toEqual([...EVENT_TYPES].sort());
+  describe("types", () => {
+    it("the SDK knows every type", () => {
+      expect(names(Object.keys(CODECS))).toEqual(names(udts.keys()));
+    });
+
+    it("the SDK knows every variant", () => {
+      const cases = (name: string) => {
+        const t = udt(name);
+        if (t.kind === "struct") throw new Error(`${name} is not an enum`);
+        return t.cases.map((c) => c.name);
+      };
+      expect(ACTION_TYPES).toEqual(cases("Action"));
+      expect(PERIOD_TYPES).toEqual(cases("Period"));
+      expect(PROPOSAL_STATUSES).toEqual(cases("ProposalStatus"));
+      const status = udt("ProposalStatus");
+      expect(status.kind === "enum" && status.cases.map((c) => c.value)).toEqual([0, 1, 2, 3]);
+    });
+
+    it.each(names(udts.keys()))("%s survives a decode and encode unchanged", (name) => {
+      const type = udtType(name);
+      const values = samples(type);
+      expect(values.length).toBeGreaterThan(0);
+      for (const value of values) {
+        conforms(value, type, name);
+        const encoded = CODECS[name]?.(value) as xdr.ScVal;
+        conforms(encoded, type, name);
+        if (name !== "InitConfig") expect(encoded.toXdr("base64")).toBe(value.toXdr("base64"));
+      }
+    });
   });
 
-  it("SDK encoders for return types match the contract's structs", () => {
-    conforms(encodePolicy(makePolicy()), okType("get_policy"), "Policy");
-    conforms(
-      encodeProposal(makeProposal({ approvals: [APPROVER.publicKey()], closedAt: 5n })),
-      okType("get_proposal"),
-      "Proposal",
-    );
-    conforms(
-      encodeTreasuryConfig({ name: "x", proposalCount: 1n, interfaceVersion: 1 }),
-      okType("get_config"),
-      "TreasuryConfig",
-    );
-    conforms(
-      enc.vec([{ address: ADMIN.publicKey(), role: "Admin" as const }], encodeMember),
-      okType("get_members"),
-      "Vec<Member>",
-    );
+  describe("events", () => {
+    it("the SDK knows every event", () => {
+      expect(names(EVENT_TYPES)).toEqual(names(events.keys()));
+    });
+
+    it.each(names(events.keys()))("decodes every field of %s", (name) => {
+      for (const { none, ...raw } of sampleEvents(name)) {
+        const event = decodeEvent(raw);
+        expect(event?.type).toBe(name);
+        const expected = (events.get(name) ?? []).map((p) =>
+          p.name === "id" ? "proposalId" : camel(p.name),
+        );
+        const data = event?.data as Record<string, unknown>;
+        expect(names(Object.keys(data))).toEqual(names(expected));
+        for (const [key, value] of Object.entries(data)) {
+          expect(value === undefined, `${name}.${key}`).toBe(none.map(camel).includes(key));
+        }
+      }
+    });
   });
 
-  describe("every SDK call matches a contract function", () => {
+  describe("functions", () => {
     let rpc: FakeRpc;
     let client: StellarSafeClient;
 
     beforeEach(() => {
       rpc = fakeRpc();
-      // Answer every call with a value of the right spec type, so decoding succeeds too.
-      const answers: Record<string, xdr.ScVal> = {
-        get_config: encodeTreasuryConfig({ name: "x", proposalCount: 1n, interfaceVersion: 1 }),
-        get_policy: encodePolicy(makePolicy()),
-        get_members: enc.vec([], encodeMember),
-        get_role: VOID,
-        get_proposal: encodeProposal(makeProposal()),
-        get_pending_proposals: enc.vec([], encodeProposal),
-        get_proposals: enc.vec([], encodeProposal),
-        get_spent: enc.struct({ period_index: enc.u64(0n), spent: enc.i128(0n) }),
-        propose_payment: enc.u64(1n),
-        set_policy: enc.u32(2),
-        balance: enc.i128(0n),
-        __deploy: enc.address(TREASURY_ID),
+      // Answer every call with a sample of the contract's return type.
+      const answer = (method: string): xdr.ScVal => {
+        const type =
+          method === "balance" ? ({ type: "scSpecTypeI128" } as TypeDef) : okTypeOrVoid(method);
+        return samples(type)[0] as xdr.ScVal;
       };
       rpc.handlers = new Proxy(
         {},
-        { get: (_t, name: string) => () => answers[name] ?? VOID, has: () => true },
+        { get: (_t, name: string) => () => answer(name), has: () => true },
       );
       client = new StellarSafeClient({ network: "testnet", rpc });
     });
 
-    it("all calls", async () => {
+    it("the SDK calls every function with the right arguments", async () => {
       const safe = client.treasury(TREASURY_ID);
-      const { version: _v, updatedAt: _u, ...policy } = makePolicy();
-      const admin = ADMIN.publicKey();
-      await safe.getSnapshot();
-      await safe.getRole(admin);
-      await safe.getProposal(1n);
+      const proposer = PROPOSER.publicKey();
+      const approver = APPROVER.publicKey();
+      const executor = EXECUTOR.publicKey();
+      const payment = { token: USDC, to: RECIPIENT, amount: 1n, department: 1 };
+
+      await safe.getConfig();
+      await safe.getMembers();
+      await safe.getRoles(approver);
+      await safe.getPolicyAssets();
+      await safe.getAssetPolicy(USDC);
+      await safe.getPaymentTimelock(USDC);
+      await safe.getBudget(1, USDC);
+      await safe.isRecipientAllowed(RECIPIENT);
+      await safe.getIndependentExecutor();
+      await safe.getProposal(0n);
+      await safe.getProposalState(0n);
+      await safe.getProposalCount();
       await safe.listProposals();
-      await safe.getSpending("ops", USDC);
-      await safe.addMember({ caller: admin, member: RECIPIENT, role: "Proposer" });
-      await safe.removeMember({ caller: admin, member: RECIPIENT });
-      await safe.setPolicy({ caller: admin, policy });
-      await safe.proposePayment({
-        proposer: PROPOSER.publicKey(),
-        token: USDC,
-        recipient: RECIPIENT,
-        amount: 1n,
-        department: "ops",
-        memo: "m",
-        expiresAt: NOW,
-      });
-      await safe.approvePayment({ approver: admin, proposalId: 1n });
-      await safe.revokeApproval({ approver: admin, proposalId: 1n });
-      await safe.executePayment({ executor: admin, proposalId: 1n });
-      await safe.cancelPayment({ caller: admin, proposalId: 1n });
-      await client.deployTreasury({
-        wasmHash: "00".repeat(32),
-        admin,
-        name: "x",
-        members: [{ address: APPROVER.publicKey(), role: "Approver" }],
-        policy,
-      });
-      expect(keypairSigner(ADMIN).address).toBe(admin);
+      await safe.getContractVersion();
+      await safe.getStorageVersion();
+      await safe.getBalances({ tokens: [USDC] });
+      await safe.propose({ proposer, action: { type: "Unpause" }, ttl: 60n });
+      await safe.proposePayment({ proposer, ...payment, ttl: 60n, metadataHash: HASH });
+      await safe.approve({ approver, proposalId: 0n });
+      await safe.revokeApproval({ approver, proposalId: 0n });
+      await safe.cancel({ caller: proposer, proposalId: 0n });
+      await safe.execute({ executor, proposalId: 0n });
+      await safe.pause({ guardian: GUARDIAN.publicKey() });
+      await safe.deposit({ from: proposer, token: USDC, amount: 1n });
+      await safe.prune({ proposalIds: [0n, 1n] }, { source: proposer });
+      await safe.migrate({ source: proposer });
+      await client.deployTreasury({ wasmHash: HASH, init: makeInit() }, { source: proposer });
 
       const called = new Set<string>();
       for (const { method, args, contractId } of rpc.calls) {
@@ -257,13 +245,23 @@ describe("contract interface conformance", () => {
           conforms(args[i] as xdr.ScVal, input.type, `${name}(${input.name.toString()})`);
         });
       }
-      // The SDK covers the entire contract interface.
-      expect([...called].sort()).toEqual(
-        spec
-          .funcs()
-          .map((f) => f.name.toString())
-          .sort(),
-      );
+      expect(names(called)).toEqual(names(spec.funcs().map((f) => f.name.toString())));
     });
   });
+
+  it("members decode from the contract's map", () => {
+    const type = okType("get_members");
+    const [value] = samples(type) as [xdr.ScVal];
+    const [member] = decodeMembers(value);
+    expect(member?.address).toBeDefined();
+    conforms(encodeMembers([{ address: APPROVER.publicKey(), roles: 2 }]), type, "members");
+    expect(dec.addressMap(value, "m", (a) => a)).toEqual([member?.address]);
+  });
 });
+
+/** `__deploy` returns the new contract's address; functions without a return value return void. */
+function okTypeOrVoid(method: string): TypeDef {
+  if (method === "__deploy") return { type: "scSpecTypeAddress" } as TypeDef;
+  if (spec.getFunc(method).outputs.length === 0) return { type: "scSpecTypeVoid" } as TypeDef;
+  return okType(method);
+}

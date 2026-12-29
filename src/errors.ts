@@ -59,31 +59,47 @@ export class DecodeError extends StellarSafeError {
  * `docs/CONTRACT_INTERFACE.md`. The SDK and contract must agree on them.
  */
 export const ContractErrorCode = {
-  AlreadyInitialized: 1,
-  NotInitialized: 2,
-  Unauthorized: 3,
-  NotMember: 4,
-  MemberAlreadyExists: 5,
-  ProposalNotFound: 6,
-  ProposalNotPending: 7,
-  ProposalExpired: 8,
-  AlreadyApproved: 9,
-  NotApproved: 10,
-  InsufficientApprovals: 11,
-  RecipientNotAllowed: 12,
-  SpendingLimitExceeded: 13,
-  PolicyVersionMismatch: 14,
-  InvalidAmount: 15,
-  InvalidPolicy: 16,
-  InvalidExpiry: 17,
-  LastAdmin: 18,
-  InsufficientBalance: 19,
-  TokenNotAllowed: 20,
-  MemoTooLong: 21,
-  TooManyPending: 22,
+  InvalidRoles: 100,
+  InvalidMemberCount: 101,
+  MissingRequiredRole: 102,
+  InvalidThreshold: 103,
+  InvalidTtl: 104,
+  InvalidPolicy: 105,
+  InvalidBudget: 106,
+  TooManyAssets: 107,
+  MemberExists: 108,
+  MemberNotFound: 109,
+  NotConfigured: 110,
+  InvalidMember: 111,
+  InvalidDelay: 112,
+  NoIndependentExecutor: 113,
+  InitTooLarge: 114,
+  Unauthorized: 200,
+  ProposalNotFound: 300,
+  ProposalNotPending: 301,
+  ProposalExpired: 302,
+  AlreadyApproved: 303,
+  NotApproved: 304,
+  InsufficientApprovals: 305,
+  InvalidPagination: 306,
+  TimelockActive: 307,
+  ProposalNotPrunable: 308,
+  ExecutorApproved: 309,
+  TimelockOutlivesProposal: 310,
+  InvalidAmount: 400,
+  AssetNotAllowed: 401,
+  AmountExceedsCap: 402,
+  RecipientNotAllowed: 403,
+  BudgetNotFound: 404,
+  BudgetExceeded: 405,
+  Paused: 406,
+  InvalidRecipient: 407,
+  Overflow: 500,
+  MigrationRequired: 600,
+  UnsupportedStorageVersion: 601,
 } as const;
 
-/** Name of a contract error, e.g. `"SpendingLimitExceeded"`. */
+/** Name of a contract error, e.g. `"BudgetExceeded"`. */
 export type ContractErrorName = keyof typeof ContractErrorCode;
 
 /**
@@ -93,38 +109,63 @@ export type ContractErrorName = keyof typeof ContractErrorCode;
  */
 export const CONTRACT_ERROR_DESCRIPTIONS: Readonly<Record<ContractErrorName, string>> =
   Object.freeze({
-    AlreadyInitialized: "The treasury has already been initialized.",
-    NotInitialized: "The treasury has not been initialized.",
+    InvalidRoles: "The role mask is empty or has unknown roles.",
+    InvalidMemberCount: "A treasury must have between 1 and 50 members.",
+    MissingRequiredRole: "The treasury needs at least one proposer, one approver and one executor.",
+    InvalidThreshold: "A threshold or approval tier is 0 or exceeds the number of approvers.",
+    InvalidTtl: "The proposal lifetime is out of bounds, or not longer than the timelock.",
+    InvalidPolicy: "The asset policy or payment timelock is malformed.",
+    InvalidBudget: "The budget limit or period is invalid.",
+    TooManyAssets: "At most 20 tokens can have a policy.",
+    MemberExists: "The address is already a member of this treasury.",
+    MemberNotFound: "The address is not a member of this treasury.",
+    NotConfigured: "The policy, budget or timelock to remove does not exist.",
+    InvalidMember: "The treasury cannot be its own member.",
+    InvalidDelay:
+      "The timelock is longer than 30 days or not shorter than the maximum proposal lifetime.",
+    NoIndependentExecutor:
+      "Independent execution needs an executor who is not required as an approver.",
+    InitTooLarge:
+      "Deployment allows at most 60 tiers, 20 budgets and 20 recipients. Add the rest later.",
     Unauthorized: "The caller does not have the role required for this action.",
-    NotMember: "The address is not a member of this treasury.",
-    MemberAlreadyExists: "The address is already a member of this treasury.",
-    ProposalNotFound: "No proposal exists with this id.",
-    ProposalNotPending: "The proposal is not pending (already executed or cancelled).",
-    ProposalExpired: "The proposal's approval window has expired.",
+    ProposalNotFound: "No proposal exists with this id (it may have been pruned).",
+    ProposalNotPending: "The proposal was already executed or cancelled.",
+    ProposalExpired: "The proposal has expired.",
     AlreadyApproved: "This member has already approved the proposal.",
-    NotApproved: "This member has not approved the proposal.",
+    NotApproved: "This member has no approval to revoke.",
     InsufficientApprovals: "The proposal does not have enough valid approvals.",
+    InvalidPagination: "A page must have between 1 and 50 entries.",
+    TimelockActive: "The proposal is approved but its timelock has not ended.",
+    ProposalNotPrunable: "The proposal is still open or closed less than 30 days ago.",
+    ExecutorApproved:
+      "The executor's own approval counts on this proposal; another executor must run it.",
+    TimelockOutlivesProposal:
+      "The timelock would end after the proposal expires. Propose again with a longer lifetime.",
+    InvalidAmount: "The amount must be greater than zero.",
+    AssetNotAllowed: "The token has no asset policy, so it cannot be spent.",
+    AmountExceedsCap: "The amount is above the token's per-payment cap.",
     RecipientNotAllowed: "The recipient is not on the treasury's allowlist.",
-    SpendingLimitExceeded:
-      "The payment would exceed the department's spending limit for this period.",
-    PolicyVersionMismatch:
-      "The policy changed after the proposal was created; its approvals are void.",
-    InvalidAmount: "The amount must be a positive integer.",
-    InvalidPolicy: "The policy configuration is invalid.",
-    InvalidExpiry: "The expiry is in the past or exceeds the policy's maximum proposal lifetime.",
-    LastAdmin: "Cannot remove or demote the last admin of the treasury.",
-    InsufficientBalance: "The treasury does not hold enough of this token.",
-    TokenNotAllowed: "The token is not enabled in the treasury policy.",
-    MemoTooLong: "The memo or name is longer than 256 bytes.",
-    TooManyPending: "The treasury has too many pending proposals; execute or cancel some first.",
+    BudgetNotFound: "The department has no budget for this token.",
+    BudgetExceeded: "The payment would exceed the department's budget for this period.",
+    Paused: "Payments are paused.",
+    InvalidRecipient: "The treasury cannot pay itself.",
+    Overflow: "An arithmetic overflow occurred.",
+    MigrationRequired:
+      "The contract was upgraded; call migrate() before anything else (anyone can).",
+    UnsupportedStorageVersion: "The stored data is newer than the contract code.",
   });
 
-const NAME_BY_CODE = new Map<number, ContractErrorName>(
+const NAME_BY_CODE: ReadonlyMap<number, ContractErrorName> = new Map<number, ContractErrorName>(
   (Object.entries(ContractErrorCode) as [ContractErrorName, number][]).map(([name, code]) => [
     code,
     name,
   ]),
 );
+
+/** Name of a contract error code, or `undefined` if this SDK does not know it. */
+export function contractErrorName(code: number): ContractErrorName | undefined {
+  return NAME_BY_CODE.get(code);
+}
 
 /**
  * Get the readable description for a contract error name or numeric code.
@@ -134,11 +175,17 @@ const NAME_BY_CODE = new Map<number, ContractErrorName>(
 export function describeContractError(nameOrCode: ContractErrorName | number): string {
   const name = typeof nameOrCode === "number" ? NAME_BY_CODE.get(nameOrCode) : nameOrCode;
   return name === undefined
-    ? `Unknown contract error #${nameOrCode}. The contract may be newer than this SDK.`
+    ? `Unknown contract error #${nameOrCode}. It may come from the token contract, or the treasury may be newer than this SDK.`
     : CONTRACT_ERROR_DESCRIPTIONS[name];
 }
 
-/** Thrown when the treasury contract rejects a call with one of its own error codes. */
+/**
+ * Thrown when a treasury call fails with a contract error code.
+ *
+ * Executing a payment also calls the token contract, whose errors arrive the
+ * same way. Stellar Asset Contract codes are below 100, so they have no
+ * {@link contractErrorName} here (`10`, for example, is too low a balance).
+ */
 export class ContractError extends StellarSafeError {
   override readonly name = "ContractError";
   /** Numeric contract error code (`Error(Contract, #N)`). */
@@ -164,7 +211,7 @@ export class ContractError extends StellarSafeError {
 
 /**
  * Extract a contract error code from a host error string such as
- * `"HostError: Error(Contract, #13)"`. Returns `undefined` when the string
+ * `"HostError: Error(Contract, #405)"`. Returns `undefined` when the string
  * contains no contract error.
  */
 export function parseContractErrorCode(message: string): number | undefined {

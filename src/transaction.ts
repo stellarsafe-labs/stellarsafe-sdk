@@ -110,7 +110,7 @@ export interface TransactionResult<T> {
   readonly ledger: number;
   /** Decoded contract return value. */
   readonly result: T;
-  /** StellarSafe events emitted by the transaction. */
+  /** Events emitted by the called (or newly deployed) treasury, not by other contracts. */
   readonly events: readonly StellarSafeEventWithMeta[];
   /** Fee actually charged, in stroops. */
   readonly feeCharged: bigint;
@@ -370,7 +370,7 @@ export class TransactionPipeline {
       hash,
       ledger: res.ledger,
       result: decode(res.returnValue ?? VOID),
-      events: decodeTransactionEvents(res, hash),
+      events: decodeTransactionEvents(res, hash, eventSource(tx, res.returnValue)),
       feeCharged: res.resultXdr.feeCharged,
     };
   }
@@ -746,22 +746,43 @@ function contractCause(code: number | undefined): { cause?: ContractError } {
   return code === undefined ? {} : { cause: new ContractError(code) };
 }
 
+/**
+ * The treasury a transaction called or created. Event names carry no
+ * namespace, so events of any other contract (such as a token) are not ours
+ * to decode.
+ */
+function eventSource(
+  tx: Transaction | FeeBumpTransaction,
+  returnValue: xdr.ScVal | undefined,
+): string | undefined {
+  const op = ("innerTransaction" in tx ? tx.innerTransaction : tx).operations[0];
+  if (op?.type !== "invokeHostFunction") return undefined;
+  if (op.func.type === "hostFunctionTypeInvokeContract") {
+    return StellarAddress.fromScAddress(op.func.invokeContract.contractAddress).toString();
+  }
+  return returnValue?.type === "scvAddress"
+    ? StellarAddress.fromScVal(returnValue).toString()
+    : undefined;
+}
+
 function decodeTransactionEvents(
   res: rpc.Api.GetSuccessfulTransactionResponse,
   hash: string,
+  contractId: string | undefined,
 ): StellarSafeEventWithMeta[] {
   const out: StellarSafeEventWithMeta[] = [];
   const closedAt = new Date(res.createdAt * 1000).toISOString();
   (res.events?.contractEventsXdr ?? []).forEach((opEvents, op) => {
     opEvents.forEach((event, i) => {
       if (event.body.type !== "v0" || event.contractId === null) return;
+      if (StrKey.encodeContract(event.contractId.value) !== contractId) return;
       const decoded = decodeEvent({ topics: event.body.v0.topics, value: event.body.v0.data });
       if (!decoded) return;
       out.push({
         ...decoded,
         meta: {
           id: `${hash}-${op}-${i}`,
-          contractId: StrKey.encodeContract(event.contractId.value),
+          contractId,
           ledger: res.ledger,
           ledgerClosedAt: closedAt,
           txHash: hash,

@@ -6,17 +6,19 @@
 import type { xdr } from "@stellar/stellar-sdk";
 import {
   dec,
-  decodeMember,
-  decodePolicy,
+  decodeAssetPolicy,
+  decodeBudgetStatus,
+  decodeConfig,
+  decodeMembers,
+  decodePaymentTimelock,
   decodeProposal,
-  decodeTreasuryConfig,
+  decodeProposalState,
   enc,
-  encodePaymentRequest,
-  encodePolicyConfig,
-  encodeRole,
+  encodeAction,
 } from "./codec.js";
 import { ContractError, SimulationError, StellarSafeError, ValidationError } from "./errors.js";
-import { findDepartmentLimit, validatePolicyConfig } from "./policy.js";
+import { LIMITS, validateAction } from "./policy.js";
+import type { RoleMask } from "./roles.js";
 import type { TransactionSigner } from "./signer.js";
 import type {
   PreparedTransaction,
@@ -28,33 +30,37 @@ import type {
 } from "./transaction.js";
 import type {
   Address,
+  AssetPolicy,
+  BudgetStatus,
+  Config,
+  KnownAction,
   Member,
-  PaymentRequest,
-  Policy,
-  PolicyConfig,
+  Payment,
+  PaymentTimelock,
   Proposal,
-  Role,
-  SpendingStatus,
+  ProposalState,
   TokenBalance,
-  TreasuryConfig,
   TreasurySnapshot,
 } from "./types.js";
-import { ROLES } from "./types.js";
 import {
   assertAccountId,
   assertAddress,
+  assertContractId,
   assertI128,
-  assertMemo,
-  assertSymbol,
-  assertU64,
   toU64,
 } from "./validation.js";
 
-/** Contract interface version this SDK targets. See `docs/CONTRACT_INTERFACE.md`. */
-export const SUPPORTED_INTERFACE_VERSION = 1;
+/**
+ * Contract version this SDK targets, as reported by `contract_version()`.
+ * Release candidates report the version without their suffix.
+ */
+export const SUPPORTED_CONTRACT_VERSION = "0.1.0";
 
 /** Options accepted by every write method. `source` defaults to the acting member. */
 export type WriteOptions = Omit<PrepareOptions, "source"> & { readonly source?: string };
+
+/** Options for writes anyone may send: `source` pays, and no member is implied. */
+export type OpenWriteOptions = WriteOptions & { readonly source: string };
 
 /** Options accepted by every read method. */
 export interface ReadOptions extends ReadConsistency {
@@ -64,7 +70,7 @@ export interface ReadOptions extends ReadConsistency {
 /** Options for {@link TreasuryClient.getBalances}. */
 export interface BalanceOptions extends ReadOptions {
   /**
-   * Token contracts to read instead of the ones named in the policy.
+   * Token contracts to read instead of the ones with an asset policy.
    * Duplicates are read once.
    */
   readonly tokens?: readonly Address[];
@@ -73,14 +79,25 @@ export interface BalanceOptions extends ReadOptions {
 /** A proposal id as `bigint`, or a safe-integer `number`/decimal `string`. */
 export type ProposalId = bigint | number | string;
 
+/** Fields shared by every proposal. */
+export interface ProposalOptions {
+  /**
+   * Seconds until the proposal expires: at most `Config.maxProposalTtl`, and
+   * longer than its timelock, if it has one.
+   */
+  readonly ttl: bigint | number;
+  /** Hex SHA-256 of off-chain metadata, so approvers can check what they sign. */
+  readonly metadataHash?: string | undefined;
+}
+
 const decodeVoid = (): void => undefined;
 
 /**
  * Client for one treasury contract.
  *
- * - **Reads** (`get*`) simulate a call and return decoded data. They need no
+ * - **Reads** simulate a call and return decoded data. They need no
  *   account or signature.
- * - **Writes** (`propose*`, `approve*`, …) return a {@link PreparedTransaction}:
+ * - **Writes** (`propose*`, `approve`, `execute`, …) return a {@link PreparedTransaction}:
  *   simulated, fee-estimated and ready to sign. Nothing is sent until you call
  *   `sign`/`submit`/`signAndSubmit`.
  *
@@ -99,107 +116,147 @@ export class TreasuryClient {
   // Reads
   // -------------------------------------------------------------------------
 
-  /** Treasury name, proposal counter and interface version. */
-  async getConfig(opts?: ReadOptions): Promise<TreasuryConfig> {
-    return this.read("get_config", [], (v) => decodeTreasuryConfig(v), opts);
+  /** Governance settings, allowlist switch and pause state. */
+  async getConfig(opts?: ReadOptions): Promise<Config> {
+    return this.read("get_config", [], (v) => decodeConfig(v), opts);
   }
 
-  /** The policy currently in force. */
-  async getPolicy(opts?: ReadOptions): Promise<Policy> {
-    return this.read("get_policy", [], (v) => decodePolicy(v), opts);
-  }
-
-  /** All members and their roles. */
+  /** All members and their role masks. */
   async getMembers(opts?: ReadOptions): Promise<Member[]> {
-    return this.read("get_members", [], (v) => dec.vec(v, "members", decodeMember), opts);
+    return this.read("get_members", [], (v) => decodeMembers(v), opts);
   }
 
-  /** Role of `address`, or `undefined` if it is not a member. */
-  async getRole(address: Address, opts?: ReadOptions): Promise<Role | undefined> {
-    assertAddress(address, "address");
+  /** Role mask of `address`, or 0 if it is not a member. See {@link roleNames}. */
+  async getRoles(address: Address, opts?: ReadOptions): Promise<RoleMask> {
+    return this.read("get_roles", [enc.address(address)], (v) => dec.u32(v, "roles"), opts);
+  }
+
+  /** Tokens with an asset policy: the only ones the treasury can pay out. */
+  async getPolicyAssets(opts?: ReadOptions): Promise<Address[]> {
+    return this.read("get_policy_assets", [], decodeAddresses, opts);
+  }
+
+  /** Payment cap and approval tiers of `token`, or `undefined` if it cannot be spent. */
+  async getAssetPolicy(token: Address, opts?: ReadOptions): Promise<AssetPolicy | undefined> {
     return this.read(
-      "get_role",
-      [enc.address(address)],
-      (v) => dec.option(v, "role", (x, p) => dec.unitEnum(x, p, ROLES)),
+      "get_asset_policy",
+      [enc.address(token, "token")],
+      (v) => dec.option(v, "policy", decodeAssetPolicy),
       opts,
     );
+  }
+
+  /** Timelock on large payments in `token`, if any. */
+  async getPaymentTimelock(
+    token: Address,
+    opts?: ReadOptions,
+  ): Promise<PaymentTimelock | undefined> {
+    return this.read(
+      "get_payment_timelock",
+      [enc.address(token, "token")],
+      (v) => dec.option(v, "timelock", decodePaymentTimelock),
+      opts,
+    );
+  }
+
+  /**
+   * Budget of a department for `token` and what is left in the current
+   * window, or `undefined` if there is none. The contract cannot list budgets.
+   */
+  async getBudget(
+    department: number,
+    token: Address,
+    opts?: ReadOptions,
+  ): Promise<BudgetStatus | undefined> {
+    return this.read(
+      "get_budget",
+      [enc.u32(department, "department"), enc.address(token, "token")],
+      (v) => dec.option(v, "budget", decodeBudgetStatus),
+      opts,
+    );
+  }
+
+  /** Whether `recipient` is on the allowlist (even while the allowlist is off). */
+  async isRecipientAllowed(recipient: Address, opts?: ReadOptions): Promise<boolean> {
+    return this.read(
+      "is_recipient_allowed",
+      [enc.address(recipient, "recipient")],
+      (v) => dec.bool(v, "allowed"),
+      opts,
+    );
+  }
+
+  /** Whether a member whose approval counts on a proposal is barred from executing it. */
+  async getIndependentExecutor(opts?: ReadOptions): Promise<boolean> {
+    return this.read("independent_executor", [], (v) => dec.bool(v, "independentExecutor"), opts);
   }
 
   /** A proposal by id. Throws `ContractError` (`ProposalNotFound`) if it does not exist. */
   async getProposal(id: ProposalId, opts?: ReadOptions): Promise<Proposal> {
-    const proposalId = toU64(id, "proposalId");
-    return this.read("get_proposal", [enc.u64(proposalId)], (v) => decodeProposal(v), opts);
+    return this.read("get_proposal", [proposalIdArg(id)], (v) => decodeProposal(v), opts);
   }
 
-  /** All proposals with stored status `Pending` (including expired and stale ones). */
-  async getPendingProposals(opts?: ReadOptions): Promise<Proposal[]> {
+  /**
+   * Live status of a proposal: approvals that count, approvals needed, when
+   * its timelock ends, and in `blockedBy` why it cannot be executed yet.
+   *
+   * `blockedBy` does not cover the independent-executor rule, which depends on
+   * who executes, or checks on the outcome of a governance action. Prepare
+   * {@link execute} for a definitive answer.
+   */
+  async getProposalState(id: ProposalId, opts?: ReadOptions): Promise<ProposalState> {
     return this.read(
-      "get_pending_proposals",
-      [],
-      (v) => dec.vec(v, "proposals", decodeProposal),
+      "get_proposal_state",
+      [proposalIdArg(id)],
+      (v) => decodeProposalState(v),
       opts,
     );
   }
 
+  /** Number of proposals ever created. Ids are `0` to `count - 1`. */
+  async getProposalCount(opts?: ReadOptions): Promise<bigint> {
+    return this.read("proposal_count", [], (v) => dec.u64(v, "count"), opts);
+  }
+
   /**
-   * Page through all proposals by id, oldest first.
+   * Proposals with ids in `start` to `start + limit - 1`, oldest first.
+   * Pruned proposals are left out, so a page can be short before the end; use
+   * {@link getProposalCount} to know when to stop.
    *
-   * - `start` — first proposal id to include (ids start at 1). Default 1.
-   * - `limit` — page size, 1–100. Default 50.
+   * - `start` — first id of the page. Default 0.
+   * - `limit` — page size, 1–50. Default 50.
    */
   async listProposals(
-    { start = 1n, limit = 50 }: { start?: ProposalId; limit?: number } = {},
+    { start = 0n, limit = LIMITS.maxPage }: { start?: ProposalId; limit?: number } = {},
     opts?: ReadOptions,
   ): Promise<Proposal[]> {
     const from = toU64(start, "start");
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-      throw new ValidationError(`limit must be an integer between 1 and 100, got ${limit}`);
+    if (!Number.isInteger(limit) || limit < 1 || limit > LIMITS.maxPage) {
+      throw new ValidationError(
+        `limit must be an integer between 1 and ${LIMITS.maxPage}, got ${limit}`,
+      );
     }
-    return this.read(
-      "get_proposals",
-      [enc.u64(from), enc.u32(limit)],
-      (v) => dec.vec(v, "proposals", decodeProposal),
-      opts,
-    );
+    return this.read("get_proposals", [enc.u64(from), enc.u32(limit)], decodeProposals, opts);
   }
 
-  /** Spending so far in the current period for a department and token, with the policy limit. */
-  async getSpending(
-    department: string,
-    token: Address,
-    opts?: ReadOptions,
-  ): Promise<SpendingStatus> {
-    assertSymbol(department, "department");
-    assertAddress(token, "token");
-    const [spend, policy] = await Promise.all([
-      this.read(
-        "get_spent",
-        [enc.symbol(department), enc.address(token)],
-        (v) => {
-          const s = dec.struct(v, "spent");
-          return {
-            periodIndex: s.field("period_index", dec.u64),
-            spent: s.field("spent", dec.i128),
-          };
-        },
-        opts,
-      ),
-      this.getPolicy(opts),
-    ]);
-    const limit = findDepartmentLimit(policy, department, token) ?? 0n;
-    const remaining = limit > spend.spent ? limit - spend.spent : 0n;
-    return { department, token, ...spend, limit, remaining };
+  /** Version of the contract code, e.g. `"0.1.0"`. */
+  async getContractVersion(opts?: ReadOptions): Promise<string> {
+    return this.read("contract_version", [], (v) => dec.string(v, "version"), opts);
+  }
+
+  /** Layout version of the stored data. See {@link migrate}. */
+  async getStorageVersion(opts?: ReadOptions): Promise<number> {
+    return this.read("storage_version", [], (v) => dec.u32(v, "storageVersion"), opts);
   }
 
   /**
-   * Balances the treasury holds of each token named in its policy: every
-   * distinct token in `allowedTokens` and `departmentLimits`, in that order.
+   * Balances the treasury holds of each token with an asset policy.
    *
    * Each balance is read by simulating `balance(treasury)` on the token
    * contract (any Soroban token, e.g. a Stellar Asset Contract). The calls run
    * in parallel and need no account or fee. A token whose call fails is
    * returned with an `error` instead of a `balance`; the read as a whole only
-   * fails on invalid input, a failure reading the policy, or an abort.
+   * fails on invalid input, a failure listing the tokens, or an abort.
    *
    * @example
    * ```ts
@@ -217,66 +274,96 @@ export class TreasuryClient {
         assertAddress(t, `tokens[${i}]`);
       });
     }
-    const list = tokens ?? policyTokens(await this.getPolicy(readOpts));
+    const list = tokens ?? (await this.getPolicyAssets(readOpts));
     const results = await this.readBalances([...new Set(list)], readOpts);
     return results.map((r) => r.balance);
   }
 
   /**
-   * Config, policy, members, pending proposals and token balances in one call.
+   * Config, members, token rules, recent proposals and balances in one call.
    *
-   * Reads run in parallel (balances start once the policy is known) and may
-   * observe consecutive ledgers; `ledger` is the newest one seen.
+   * Reads run in parallel where possible and may observe consecutive ledgers;
+   * `ledger` is the newest one seen.
    */
   async getSnapshot(opts?: ReadOptions): Promise<TreasurySnapshot> {
-    const policyAndBalances = this.readWithLedger(
-      "get_policy",
-      [],
-      (v) => decodePolicy(v),
-      opts,
-    ).then(async (policy) => ({
-      policy,
-      balances: await this.readBalances(policyTokens(policy.result), opts),
-    }));
-    const [config, { policy, balances }, members, pending] = await Promise.all([
-      this.readWithLedger("get_config", [], (v) => decodeTreasuryConfig(v), opts),
-      policyAndBalances,
-      this.readWithLedger("get_members", [], (v) => dec.vec(v, "members", decodeMember), opts),
-      this.readWithLedger(
-        "get_pending_proposals",
-        [],
-        (v) => dec.vec(v, "proposals", decodeProposal),
-        opts,
-      ),
+    let ledger = 0;
+    const read = async <T>(
+      method: string,
+      args: xdr.ScVal[],
+      decode: (v: xdr.ScVal) => T,
+    ): Promise<T> => {
+      const res = await this.readWithLedger(method, args, decode, opts);
+      ledger = Math.max(ledger, res.latestLedger);
+      return res.result;
+    };
+
+    const readAssets = async () => {
+      const tokens = await read("get_policy_assets", [], decodeAddresses);
+      const [rules, balances] = await Promise.all([
+        Promise.all(
+          tokens.map(async (token) => {
+            const [policy, timelock] = await Promise.all([
+              read("get_asset_policy", [enc.address(token)], (v) =>
+                dec.option(v, "policy", decodeAssetPolicy),
+              ),
+              read("get_payment_timelock", [enc.address(token)], (v) =>
+                dec.option(v, "timelock", decodePaymentTimelock),
+              ),
+            ]);
+            // Removed by governance between the two reads.
+            return policy && { token, policy, timelock };
+          }),
+        ),
+        this.readBalances(tokens, opts),
+      ]);
+      ledger = Math.max(ledger, ...balances.map((b) => b.latestLedger));
+      return {
+        assets: rules.filter((r) => r !== undefined),
+        balances: balances.map((b) => b.balance),
+      };
+    };
+    const readProposals = async () => {
+      const proposalCount = await read("proposal_count", [], (v) => dec.u64(v, "count"));
+      const page = BigInt(LIMITS.maxPage);
+      const start = proposalCount > page ? proposalCount - page : 0n;
+      const recentProposals =
+        proposalCount === 0n
+          ? []
+          : await read("get_proposals", [enc.u64(start), enc.u32(LIMITS.maxPage)], decodeProposals);
+      return { proposalCount, recentProposals };
+    };
+
+    const [config, members, independentExecutor, assets, proposals] = await Promise.all([
+      read("get_config", [], (v) => decodeConfig(v)),
+      read("get_members", [], (v) => decodeMembers(v)),
+      read("independent_executor", [], (v) => dec.bool(v, "independentExecutor")),
+      readAssets(),
+      readProposals(),
     ]);
     return {
       contractId: this.contractId,
-      config: config.result,
-      policy: policy.result,
-      members: members.result,
-      pendingProposals: pending.result,
-      balances: balances.map((b) => b.balance),
-      ledger: Math.max(
-        config.latestLedger,
-        policy.latestLedger,
-        members.latestLedger,
-        pending.latestLedger,
-        ...balances.map((b) => b.latestLedger),
-      ),
+      config,
+      members,
+      independentExecutor,
+      ...assets,
+      ...proposals,
+      ledger,
     };
   }
 
   /**
-   * Check the deployed contract speaks the interface version this SDK targets.
+   * Check that the deployed contract is a version this SDK supports. Before
+   * 1.0 a new minor version is breaking and a new patch version is not.
    *
-   * @throws {ValidationError} if the versions differ.
+   * @throws {ValidationError} if it is not.
    */
   async assertCompatible(opts?: ReadOptions): Promise<void> {
-    const { interfaceVersion } = await this.getConfig(opts);
-    if (interfaceVersion !== SUPPORTED_INTERFACE_VERSION) {
+    const version = await this.getContractVersion(opts);
+    const series = (v: string) => v.split(".").slice(0, 2).join(".");
+    if (series(version) !== series(SUPPORTED_CONTRACT_VERSION)) {
       throw new ValidationError(
-        `Treasury ${this.contractId} implements interface v${interfaceVersion}, ` +
-          `but this SDK supports v${SUPPORTED_INTERFACE_VERSION}. Upgrade @stellarsafe/sdk.`,
+        `Treasury ${this.contractId} runs contract version ${version}, ` +
+          `but this SDK supports ${series(SUPPORTED_CONTRACT_VERSION)}.x`,
       );
     }
   }
@@ -285,96 +372,73 @@ export class TreasuryClient {
   // Writes
   // -------------------------------------------------------------------------
 
-  /** Add a member. Caller must be an Admin. */
-  async addMember(
-    params: { caller: Address; member: Address; role: Role },
-    opts?: WriteOptions,
-  ): Promise<PreparedTransaction<void>> {
-    assertAccountId(params.caller, "caller");
-    assertAddress(params.member, "member");
-    assertRole(params.role, "role");
-    return this.write(
-      "add_member",
-      [enc.address(params.caller), enc.address(params.member), encodeRole(params.role)],
-      decodeVoid,
-      params.caller,
-      opts,
-    );
-  }
-
   /**
-   * Remove a member. Caller must be an Admin. The contract removes the
-   * member's approvals from pending proposals and refuses to remove the last Admin.
-   */
-  async removeMember(
-    params: { caller: Address; member: Address },
-    opts?: WriteOptions,
-  ): Promise<PreparedTransaction<void>> {
-    assertAccountId(params.caller, "caller");
-    assertAddress(params.member, "member");
-    return this.write(
-      "remove_member",
-      [enc.address(params.caller), enc.address(params.member)],
-      decodeVoid,
-      params.caller,
-      opts,
-    );
-  }
-
-  /**
-   * Replace the policy. Caller must be an Admin. Bumps the policy version,
-   * which voids approvals on all pending proposals.
+   * Propose any action. Caller must be a proposer.
    *
-   * The config is validated locally first; see {@link validatePolicyConfig}.
-   *
-   * @returns prepared transaction whose result is the new policy version.
+   * @returns prepared transaction whose result is the new proposal id.
    */
-  async setPolicy(
-    params: { caller: Address; policy: PolicyConfig },
+  async propose(
+    params: ProposalOptions & { proposer: Address; action: KnownAction },
     opts?: WriteOptions,
-  ): Promise<PreparedTransaction<number>> {
-    assertAccountId(params.caller, "caller");
-    validatePolicyConfig(params.policy);
+  ): Promise<PreparedTransaction<bigint>> {
+    assertAccountId(params.proposer, "proposer");
+    validateAction(params.action);
     return this.write(
-      "set_policy",
-      [enc.address(params.caller), encodePolicyConfig(params.policy)],
-      (v) => dec.u32(v, "version"),
-      params.caller,
+      "propose",
+      [enc.address(params.proposer), encodeAction(params.action), ...proposalArgs(params)],
+      decodeProposalId,
+      params.proposer,
       opts,
     );
   }
 
   /**
-   * Create a payment proposal. Caller must be a member (any role).
+   * Propose a payment. Caller must be a proposer.
+   *
+   * The contract checks the policy, allowlist and budget limit now, but what
+   * the department already spent only when the payment is executed. Compare
+   * the amount with `remaining` from {@link getBudget} first.
    *
    * @returns prepared transaction whose result is the new proposal id.
    */
   async proposePayment(
-    params: PaymentRequest & { proposer: Address },
+    params: ProposalOptions & Payment & { proposer: Address },
     opts?: WriteOptions,
   ): Promise<PreparedTransaction<bigint>> {
-    const { proposer, ...request } = params;
-    assertAccountId(proposer, "proposer");
-    assertPaymentRequest(request);
+    assertAccountId(params.proposer, "proposer");
+    assertI128(params.amount, "amount", { positive: true });
     return this.write(
       "propose_payment",
-      [enc.address(proposer), encodePaymentRequest(request)],
-      (v) => dec.u64(v, "proposalId"),
-      proposer,
+      [
+        enc.address(params.proposer),
+        enc.address(params.token, "token"),
+        enc.address(params.to, "to"),
+        enc.i128(params.amount),
+        enc.u32(params.department, "department"),
+        ...proposalArgs(params),
+      ],
+      decodeProposalId,
+      params.proposer,
       opts,
     );
   }
 
-  /** Approve a proposal. Caller must be an Approver or Admin who has not yet approved. */
-  async approvePayment(
+  /**
+   * Approve a proposal. Caller must be an approver. Approve again to renew an
+   * approval that stopped counting because the rules changed.
+   *
+   * @returns prepared transaction whose result is the number of approvals that count.
+   */
+  async approve(
     params: { approver: Address; proposalId: ProposalId },
     opts?: WriteOptions,
-  ): Promise<PreparedTransaction<void>> {
-    return this.proposalAction(
-      "approve_payment",
+  ): Promise<PreparedTransaction<number>> {
+    return this.act(
+      "approve",
       params.approver,
       "approver",
-      params.proposalId,
+      [proposalIdArg(params.proposalId)],
+      (v) => dec.u32(v, "approvals"),
       opts,
     );
   }
@@ -384,38 +448,112 @@ export class TreasuryClient {
     params: { approver: Address; proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<PreparedTransaction<void>> {
-    return this.proposalAction(
+    return this.act(
       "revoke_approval",
       params.approver,
       "approver",
-      params.proposalId,
+      [proposalIdArg(params.proposalId)],
+      decodeVoid,
       opts,
     );
   }
 
   /**
-   * Execute an approved proposal: re-checks every policy rule on-chain and
-   * transfers the tokens. Caller must be an Approver or Admin.
+   * Cancel a pending proposal. Caller must be its proposer or a guardian.
+   * Guardians cannot cancel a proposal that removes or changes a guardian.
    */
-  async executePayment(
-    params: { executor: Address; proposalId: ProposalId },
+  async cancel(
+    params: { caller: Address; proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<PreparedTransaction<void>> {
-    return this.proposalAction(
-      "execute_payment",
-      params.executor,
-      "executor",
-      params.proposalId,
+    return this.act(
+      "cancel",
+      params.caller,
+      "caller",
+      [proposalIdArg(params.proposalId)],
+      decodeVoid,
       opts,
     );
   }
 
-  /** Cancel a pending proposal. Caller must be the proposer or an Admin. */
-  async cancelPayment(
-    params: { caller: Address; proposalId: ProposalId },
+  /**
+   * Execute an approved proposal: re-checks every rule on-chain, then pays or
+   * applies the change. Caller must be an executor.
+   */
+  async execute(
+    params: { executor: Address; proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<PreparedTransaction<void>> {
-    return this.proposalAction("cancel_payment", params.caller, "caller", params.proposalId, opts);
+    return this.act(
+      "execute",
+      params.executor,
+      "executor",
+      [proposalIdArg(params.proposalId)],
+      decodeVoid,
+      opts,
+    );
+  }
+
+  /**
+   * Stop all payments at once. Caller must be a guardian. Only an executed
+   * `Unpause` proposal resumes them.
+   */
+  async pause(
+    params: { guardian: Address },
+    opts?: WriteOptions,
+  ): Promise<PreparedTransaction<void>> {
+    return this.act("pause", params.guardian, "guardian", [], decodeVoid, opts);
+  }
+
+  /** Move tokens into the treasury and emit a `deposited` event. Anyone may deposit. */
+  async deposit(
+    params: { from: Address; token: Address; amount: bigint },
+    opts?: WriteOptions,
+  ): Promise<PreparedTransaction<void>> {
+    assertI128(params.amount, "amount", { positive: true });
+    return this.act(
+      "deposit",
+      params.from,
+      "from",
+      [enc.address(params.token, "token"), enc.i128(params.amount)],
+      decodeVoid,
+      opts,
+    );
+  }
+
+  /**
+   * Delete up to 50 proposals that closed at least 30 days ago from storage.
+   * Anyone may do this. If one cannot be pruned, none are.
+   *
+   * @returns prepared transaction whose result is the number pruned.
+   */
+  async prune(
+    params: { proposalIds: readonly ProposalId[] },
+    opts: OpenWriteOptions,
+  ): Promise<PreparedTransaction<number>> {
+    const { length } = params.proposalIds;
+    if (length < 1 || length > LIMITS.maxPage) {
+      throw new ValidationError(
+        `proposalIds must have 1 to ${LIMITS.maxPage} entries, got ${length}`,
+      );
+    }
+    return this.write(
+      "prune_proposals",
+      [enc.vec(params.proposalIds, (id) => proposalIdArg(id))],
+      (v) => dec.u32(v, "pruned"),
+      opts.source,
+      opts,
+    );
+  }
+
+  /**
+   * Convert stored data after an upgrade. Anyone may do this; it does nothing
+   * if the data is current. Needed when writes fail with `MigrationRequired`.
+   *
+   * @returns prepared transaction whose result is the storage version.
+   */
+  async migrate(opts: OpenWriteOptions): Promise<PreparedTransaction<number>> {
+    return this.write("migrate", [], (v) => dec.u32(v, "storageVersion"), opts.source, opts);
   }
 
   /**
@@ -426,7 +564,7 @@ export class TreasuryClient {
    * ```ts
    * const safe = client.treasury(id).connect(keypairSigner(secret));
    * const { result: proposalId } = await safe.proposePayment({ ... });
-   * await safe.approvePayment({ proposalId });
+   * await safe.approve({ proposalId });
    * ```
    */
   connect(signer: TransactionSigner, submitOptions?: SubmitOptions): ConnectedTreasury {
@@ -464,6 +602,8 @@ export class TreasuryClient {
     return Promise.all(
       tokens.map(async (token) => {
         try {
+          // The contract accepts any address as a token, even an account.
+          assertContractId(token, "token");
           const { result, latestLedger } = await this.pipeline.read(
             token,
             "balance",
@@ -494,17 +634,32 @@ export class TreasuryClient {
     });
   }
 
-  private proposalAction(
+  /** A write whose first argument is the acting account. */
+  private async act<T>(
     method: string,
     actor: Address,
     field: string,
-    id: ProposalId,
+    args: xdr.ScVal[],
+    decode: (v: xdr.ScVal) => T,
     opts?: WriteOptions,
-  ): Promise<PreparedTransaction<void>> {
+  ): Promise<PreparedTransaction<T>> {
     assertAccountId(actor, field);
-    const proposalId = toU64(id, "proposalId");
-    return this.write(method, [enc.address(actor), enc.u64(proposalId)], decodeVoid, actor, opts);
+    return this.write(method, [enc.address(actor), ...args], decode, actor, opts);
   }
+}
+
+const decodeProposalId = (v: xdr.ScVal): bigint => dec.u64(v, "proposalId");
+const decodeProposals = (v: xdr.ScVal): Proposal[] => dec.vec(v, "proposals", decodeProposal);
+const decodeAddresses = (v: xdr.ScVal): Address[] => dec.vec(v, "assets", dec.address);
+
+function proposalIdArg(id: ProposalId): xdr.ScVal {
+  return enc.u64(toU64(id, "proposalId"));
+}
+
+function proposalArgs({ ttl, metadataHash }: ProposalOptions): xdr.ScVal[] {
+  const seconds = toU64(ttl, "ttl");
+  if (seconds === 0n) throw new ValidationError("ttl must be greater than zero");
+  return [enc.u64(seconds), enc.option(metadataHash, enc.hash, "metadataHash")];
 }
 
 /**
@@ -528,54 +683,68 @@ export class ConnectedTreasury {
     return this.signer.address;
   }
 
-  addMember(
-    params: { member: Address; role: Role },
+  propose(
+    params: ProposalOptions & { action: KnownAction },
     opts?: WriteOptions,
-  ): Promise<TransactionResult<void>> {
-    return this.run(this.client.addMember({ caller: this.address, ...params }, opts));
+  ): Promise<TransactionResult<bigint>> {
+    return this.run(this.client.propose({ ...params, proposer: this.address }, opts));
   }
 
-  removeMember(params: { member: Address }, opts?: WriteOptions): Promise<TransactionResult<void>> {
-    return this.run(this.client.removeMember({ caller: this.address, ...params }, opts));
-  }
-
-  setPolicy(
-    params: { policy: PolicyConfig },
+  proposePayment(
+    params: ProposalOptions & Payment,
     opts?: WriteOptions,
-  ): Promise<TransactionResult<number>> {
-    return this.run(this.client.setPolicy({ caller: this.address, ...params }, opts));
+  ): Promise<TransactionResult<bigint>> {
+    return this.run(this.client.proposePayment({ ...params, proposer: this.address }, opts));
   }
 
-  proposePayment(params: PaymentRequest, opts?: WriteOptions): Promise<TransactionResult<bigint>> {
-    return this.run(this.client.proposePayment({ proposer: this.address, ...params }, opts));
-  }
-
-  approvePayment(
+  approve(
     params: { proposalId: ProposalId },
     opts?: WriteOptions,
-  ): Promise<TransactionResult<void>> {
-    return this.run(this.client.approvePayment({ approver: this.address, ...params }, opts));
+  ): Promise<TransactionResult<number>> {
+    return this.run(this.client.approve({ ...params, approver: this.address }, opts));
   }
 
   revokeApproval(
     params: { proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<TransactionResult<void>> {
-    return this.run(this.client.revokeApproval({ approver: this.address, ...params }, opts));
+    return this.run(this.client.revokeApproval({ ...params, approver: this.address }, opts));
   }
 
-  executePayment(
+  cancel(
     params: { proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<TransactionResult<void>> {
-    return this.run(this.client.executePayment({ executor: this.address, ...params }, opts));
+    return this.run(this.client.cancel({ ...params, caller: this.address }, opts));
   }
 
-  cancelPayment(
+  execute(
     params: { proposalId: ProposalId },
     opts?: WriteOptions,
   ): Promise<TransactionResult<void>> {
-    return this.run(this.client.cancelPayment({ caller: this.address, ...params }, opts));
+    return this.run(this.client.execute({ ...params, executor: this.address }, opts));
+  }
+
+  pause(opts?: WriteOptions): Promise<TransactionResult<void>> {
+    return this.run(this.client.pause({ guardian: this.address }, opts));
+  }
+
+  deposit(
+    params: { token: Address; amount: bigint },
+    opts?: WriteOptions,
+  ): Promise<TransactionResult<void>> {
+    return this.run(this.client.deposit({ ...params, from: this.address }, opts));
+  }
+
+  prune(
+    params: { proposalIds: readonly ProposalId[] },
+    opts?: WriteOptions,
+  ): Promise<TransactionResult<number>> {
+    return this.run(this.client.prune(params, { source: this.address, ...opts }));
+  }
+
+  migrate(opts?: WriteOptions): Promise<TransactionResult<number>> {
+    return this.run(this.client.migrate({ source: this.address, ...opts }));
   }
 
   private async run<T>(prepared: Promise<PreparedTransaction<T>>): Promise<TransactionResult<T>> {
@@ -592,24 +761,4 @@ function tokenError(err: StellarSafeError): StellarSafeError {
   return new SimulationError(
     typeof err.cause === "string" ? err.cause : `Error(Contract, #${err.contractCode})`,
   );
-}
-
-/** Distinct tokens named in a policy: `allowedTokens`, then `departmentLimits`. */
-function policyTokens(policy: Policy): Address[] {
-  return [...new Set([...policy.allowedTokens, ...policy.departmentLimits.map((l) => l.token)])];
-}
-
-export function assertRole(value: unknown, field: string): asserts value is Role {
-  if (!(ROLES as readonly unknown[]).includes(value)) {
-    throw new ValidationError(`${field} must be one of ${ROLES.join(", ")}, got ${String(value)}`);
-  }
-}
-
-function assertPaymentRequest(r: PaymentRequest): void {
-  assertAddress(r.token, "token");
-  assertAddress(r.recipient, "recipient");
-  assertI128(r.amount, "amount", { positive: true });
-  assertSymbol(r.department, "department");
-  assertMemo(r.memo, "memo");
-  assertU64(r.expiresAt, "expiresAt");
 }

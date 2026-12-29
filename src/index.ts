@@ -6,6 +6,8 @@
 
 export { formatAmount, parseAmount, STELLAR_ASSET_DECIMALS } from "./amount.js";
 export type {
+  DeployOptions,
+  DeployTreasuryParams,
   EventPage,
   GetEventsOptions,
   StellarSafeClientOptions,
@@ -13,21 +15,31 @@ export type {
 } from "./client.js";
 export { StellarSafeClient } from "./client.js";
 export {
-  decodeMember,
-  decodePolicy,
+  ACTION_TYPES,
+  decodeAction,
+  decodeAssetPolicy,
+  decodeBudgetStatus,
+  decodeConfig,
+  decodeMembers,
+  decodePaymentTimelock,
   decodeProposal,
-  decodeTreasuryConfig,
-  encodePaymentRequest,
-  encodePolicy,
-  encodePolicyConfig,
+  decodeProposalState,
+  encodeAction,
+  encodeAssetPolicy,
+  encodeBudgetStatus,
+  encodeConfig,
+  encodeInitConfig,
+  encodeMembers,
+  encodePaymentTimelock,
   encodeProposal,
-  encodeTreasuryConfig,
+  encodeProposalState,
 } from "./codec.js";
 export type { ContractErrorName, StellarSafeErrorCode } from "./errors.js";
 export {
   CONTRACT_ERROR_DESCRIPTIONS,
   ContractError,
   ContractErrorCode,
+  contractErrorName,
   DecodeError,
   describeContractError,
   isContractError,
@@ -48,23 +60,21 @@ export type {
   StellarSafeEventType,
   StellarSafeEventWithMeta,
 } from "./events.js";
-export { decodeEvent, EVENT_NAMESPACE, EVENT_TYPES, eventTopicFilter } from "./events.js";
+export { decodeEvent, EVENT_TYPES, eventTopicFilter } from "./events.js";
 export type { NetworkConfig, NetworkName } from "./networks.js";
 export { NETWORKS } from "./networks.js";
-export type { CheckPaymentContext, PolicyViolation, ProposalState } from "./policy.js";
 export {
-  canApprove,
-  checkPayment,
-  findDepartmentLimit,
-  getProposalState,
-  monthlyPeriod,
-  periodBounds,
-  periodIndex,
+  LIMITS,
   requiredApprovals,
-  THIRTY_DAYS_SECONDS,
-  validatePolicyConfig,
+  validateAction,
+  validateAssetPolicy,
+  validateBudget,
+  validateInitConfig,
+  validatePaymentTimelock,
 } from "./policy.js";
 export type { RetryOptions } from "./retry.js";
+export type { RoleMask, RoleName, RolesInput } from "./roles.js";
+export { ALL_ROLES, hasRole, ROLE_BITS, roleNames, toRoleMask } from "./roles.js";
 export type { TransactionSigner } from "./signer.js";
 export { keypairSigner } from "./signer.js";
 export type {
@@ -76,8 +86,14 @@ export type {
   TransactionResult,
 } from "./transaction.js";
 export { PreparedTransaction, READ_ONLY_SOURCE } from "./transaction.js";
-export type { BalanceOptions, ProposalId, ReadOptions, WriteOptions } from "./treasury.js";
-export { ConnectedTreasury, SUPPORTED_INTERFACE_VERSION, TreasuryClient } from "./treasury.js";
+export type {
+  BalanceOptions,
+  OpenWriteOptions,
+  ProposalId,
+  ProposalOptions,
+  ReadOptions,
+  WriteOptions,
+} from "./treasury.js";
+export { ConnectedTreasury, SUPPORTED_CONTRACT_VERSION, TreasuryClient } from "./treasury.js";
 export type * from "./types.js";
-export { ROLES } from "./types.js";
 export { isValidAddress, isValidContractId } from "./validation.js";

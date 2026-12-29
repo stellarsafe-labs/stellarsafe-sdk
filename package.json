@@ -64,7 +64,7 @@
     "prepublishOnly": "npm run clean && npm run build && npm run check:exports",
     "ci": "npm run lint && npm run typecheck && npm run test:coverage && npm run build && npm run check:exports && npm run check:browser",
     "check:browser": "esbuild dist/index.js --bundle --platform=browser --format=esm --log-level=warning --outfile=dist/.browser-check.js && rm dist/.browser-check.js",
-    "test:e2e": "STELLARSAFE_INTEGRATION=1 STELLARSAFE_E2E=1 vitest run test/integration/lifecycle.e2e.test.ts"
+    "test:e2e": "STELLARSAFE_INTEGRATION=1 STELLARSAFE_E2E=1 vitest run --silent=false --maxWorkers=4 test/integration/e2e"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^17.4.0"

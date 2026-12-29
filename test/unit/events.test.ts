@@ -1,137 +1,132 @@
-import { xdr } from "@stellar/stellar-sdk";
+import type { xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
-import { enc, encodeRole } from "../../src/codec.js";
-import { DecodeError, decodeEvent, EVENT_TYPES, eventTopicFilter } from "../../src/index.js";
-import { ADMIN, APPROVER, RECIPIENT, USDC } from "../helpers/fixtures.js";
+import { enc, encodeBudget } from "../../src/codec.js";
+import {
+  DecodeError,
+  decodeEvent,
+  encodeAction,
+  encodeAssetPolicy,
+  encodeConfig,
+  encodeMembers,
+  eventTopicFilter,
+} from "../../src/index.js";
+import {
+  APPROVER,
+  HASH,
+  MEMBERS,
+  makeConfig,
+  makePolicy,
+  PROPOSER,
+  RECIPIENT,
+  USDC,
+} from "../helpers/fixtures.js";
 
-const ns = enc.symbol("stellarsafe");
-const topics = (name: string, ...rest: xdr.ScVal[]) => [ns, enc.symbol(name), ...rest];
+const proposer = PROPOSER.publicKey();
+const approver = APPROVER.publicKey();
+const id = enc.u64(7n);
+const topics = (name: string, ...rest: xdr.ScVal[]) => [enc.symbol(name), ...rest];
+const payment = { token: USDC, to: RECIPIENT, amount: 500n, department: 1 };
+const budget = { limit: 9n, period: { type: "CalendarQuarter" as const } };
 
+// Field coverage of every event is checked in contract-spec.test.ts; these check values.
 describe("decodeEvent", () => {
-  const admin = ADMIN.publicKey();
-  const approver = APPROVER.publicKey();
-  const id = enc.u64(7n);
-
-  it.each([
-    [
-      "initialized",
-      topics("initialized"),
-      enc.struct({
-        name: enc.string("Acme"),
-        admin: enc.address(admin),
-        policy_version: enc.u32(1),
-      }),
-      { name: "Acme", admin, policyVersion: 1 },
-    ],
-    [
-      "member_added",
-      topics("member_added", enc.address(approver)),
-      encodeRole("Approver"),
-      { member: approver, role: "Approver" },
-    ],
-    [
-      "member_removed",
-      topics("member_removed", enc.address(approver)),
-      xdr.ScVal.scvVoid(),
-      { member: approver },
-    ],
-    ["policy_updated", topics("policy_updated"), enc.u32(3), { version: 3 }],
-    [
-      "proposed",
-      topics("proposed", id),
-      enc.struct({
-        proposer: enc.address(admin),
-        token: enc.address(USDC),
-        recipient: enc.address(RECIPIENT),
-        amount: enc.i128(500n),
-        department: enc.symbol("ops"),
-        expires_at: enc.u64(99n),
-      }),
-      {
-        proposalId: 7n,
-        proposer: admin,
-        token: USDC,
-        recipient: RECIPIENT,
-        amount: 500n,
-        department: "ops",
-        expiresAt: 99n,
-      },
-    ],
-    [
-      "approved",
-      topics("approved", id),
-      enc.struct({ approver: enc.address(approver), approvals: enc.u32(2) }),
-      { proposalId: 7n, approver, approvals: 2 },
-    ],
-    [
-      "approval_revoked",
-      topics("approval_revoked", id),
-      enc.struct({ approver: enc.address(approver), approvals: enc.u32(1) }),
-      { proposalId: 7n, approver, approvals: 1 },
-    ],
-    [
-      "executed",
-      topics("executed", id),
-      enc.struct({
-        executor: enc.address(approver),
-        token: enc.address(USDC),
-        recipient: enc.address(RECIPIENT),
-        amount: enc.i128(500n),
-        department: enc.symbol("ops"),
-      }),
-      {
-        proposalId: 7n,
-        executor: approver,
-        token: USDC,
-        recipient: RECIPIENT,
-        amount: 500n,
-        department: "ops",
-      },
-    ],
-    [
-      "cancelled",
-      topics("cancelled", id),
-      enc.struct({ by: enc.address(admin) }),
-      { proposalId: 7n, by: admin },
-    ],
-  ])("decodes %s", (type, t, value, data) => {
-    expect(decodeEvent({ topics: t, value })).toEqual({ type, data });
+  it("treasury_initialized", () => {
+    const value = enc.struct({
+      config: encodeConfig(makeConfig()),
+      members: encodeMembers(MEMBERS),
+      asset_policies: enc.addressMap(
+        [USDC],
+        (t) => t,
+        () => encodeAssetPolicy(makePolicy()),
+      ),
+      budgets: enc.vec([budget], (b) =>
+        enc.struct({
+          department: enc.u32(1),
+          token: enc.address(USDC),
+          budget: encodeBudget(b),
+        }),
+      ),
+      allowlist: enc.vec([RECIPIENT], enc.address),
+    });
+    expect(decodeEvent({ topics: topics("treasury_initialized"), value })?.data).toEqual({
+      config: makeConfig(),
+      members: MEMBERS,
+      assetPolicies: [{ token: USDC, policy: makePolicy() }],
+      budgets: [{ department: 1, token: USDC, budget }],
+      allowlist: [RECIPIENT],
+    });
   });
 
-  it("covers every event type", () => {
-    expect(EVENT_TYPES).toHaveLength(9);
+  it("proposal_created, with and without a metadata hash", () => {
+    const action = { type: "Payment", ...payment } as const;
+    const fields = {
+      action: encodeAction(action),
+      expires_at: enc.u64(99n),
+      config_version: enc.u32(3),
+    };
+    const t = topics("proposal_created", id, enc.address(proposer));
+    const data = { proposalId: 7n, proposer, action, expiresAt: 99n, configVersion: 3 };
+    expect(
+      decodeEvent({ topics: t, value: enc.struct({ ...fields, metadata_hash: enc.hash(HASH) }) })
+        ?.data,
+    ).toEqual({ ...data, metadataHash: HASH });
+    // The host leaves `None` fields out of the map.
+    expect(decodeEvent({ topics: t, value: enc.struct(fields) })?.data).toEqual({
+      ...data,
+      metadataHash: undefined,
+    });
   });
 
-  it("ignores foreign and unknown events", () => {
-    expect(decodeEvent({ topics: [enc.symbol("transfer")], value: enc.u32(1) })).toBeUndefined();
+  it("payment_executed", () => {
+    const value = enc.struct({
+      to: enc.address(RECIPIENT),
+      amount: enc.i128(500n),
+      department: enc.u32(1),
+      window: enc.u64(24_323n),
+      window_spent: enc.i128(1_500n),
+    });
+    const event = decodeEvent({ topics: topics("payment_executed", id, enc.address(USDC)), value });
+    expect(event).toEqual({
+      type: "payment_executed",
+      data: { proposalId: 7n, ...payment, window: 24_323n, windowSpent: 1_500n },
+    });
+  });
+
+  it("reads members from topics", () => {
+    const revoked = topics("approval_revoked", id, enc.address(approver));
+    expect(decodeEvent({ topics: revoked, value: enc.struct({}) })?.data).toEqual({
+      proposalId: 7n,
+      approver,
+    });
+  });
+
+  it("ignores unknown events and unknown fields", () => {
+    expect(decodeEvent({ topics: topics("transfer"), value: enc.u32(1) })).toBeUndefined();
+    expect(decodeEvent({ topics: topics("toString"), value: enc.u32(1) })).toBeUndefined();
     expect(decodeEvent({ topics: [], value: enc.u32(1) })).toBeUndefined();
-    expect(decodeEvent({ topics: [ns], value: enc.u32(1) })).toBeUndefined();
-    expect(decodeEvent({ topics: [ns, enc.u32(1)], value: enc.u32(1) })).toBeUndefined();
-    expect(decodeEvent({ topics: topics("future_event"), value: enc.u32(1) })).toBeUndefined();
+    expect(decodeEvent({ topics: [enc.u32(1)], value: enc.u32(1) })).toBeUndefined();
+    const value = enc.struct({ by: enc.address(approver), reason: enc.u32(1) });
+    expect(decodeEvent({ topics: topics("paused"), value })?.data).toEqual({ by: approver });
   });
 
   it("throws on malformed known events", () => {
-    expect(() => decodeEvent({ topics: topics("approved"), value: enc.u32(1) })).toThrow(
-      DecodeError,
-    );
+    expect(() => decodeEvent({ topics: topics("paused"), value: enc.u32(1) })).toThrow(DecodeError);
     expect(() =>
-      decodeEvent({
-        topics: topics("approved"),
-        value: enc.struct({ approver: enc.address(approver), approvals: enc.u32(2) }),
-      }),
+      decodeEvent({ topics: topics("proposal_approved", id), value: enc.struct({}) }),
     ).toThrow(/missing topic 2/);
   });
 });
 
 describe("eventTopicFilter", () => {
-  it("matches all StellarSafe events by default", () => {
-    const [filter] = eventTopicFilter();
-    expect(filter).toEqual([ns.toXdr("base64"), "**"]);
+  it("matches all events by default", () => {
+    expect(eventTopicFilter()).toEqual([["**"]]);
+    expect(eventTopicFilter([])).toEqual([["**"]]);
   });
 
   it("builds one pattern per type", () => {
-    const f = eventTopicFilter(["approved", "executed"]);
-    expect(f).toHaveLength(2);
-    expect(f[1]).toEqual([ns.toXdr("base64"), enc.symbol("executed").toXdr("base64"), "**"]);
+    expect(eventTopicFilter(["paused", "deposited"])).toEqual([
+      [enc.symbol("paused").toXdr("base64"), "**"],
+      [enc.symbol("deposited").toXdr("base64"), "**"],
+    ]);
   });
 });

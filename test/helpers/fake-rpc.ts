@@ -41,8 +41,8 @@ export interface FakeRpc extends RpcClient {
   sendStatuses: Array<"PENDING" | "DUPLICATE" | "TRY_AGAIN_LATER" | "ERROR">;
   /** Override getTransaction outcomes (consumed in order; then SUCCESS). */
   txStatuses: Array<"NOT_FOUND" | "SUCCESS" | "FAILED">;
-  /** Events attached to successful transactions. */
-  txEvents: { topics: ScVal[]; data: ScVal }[];
+  /** Events attached to successful transactions, emitted by `contractId(contractSeed ?? 10)`. */
+  txEvents: { topics: ScVal[]; data: ScVal; contractSeed?: number }[];
   /** Pages returned by getEvents, consumed in order. */
   eventPages: Awaited<ReturnType<RpcClient["getEvents"]>>[];
   readonly eventRequests: Parameters<RpcClient["getEvents"]>[0][];
@@ -173,7 +173,6 @@ export function fakeRpc(opts: FakeRpcOptions = {}): FakeRpc {
       // The transaction is applied in the next ledger, which the fake now reports.
       fake.ledger += 1;
       const { method } = invocation(tx);
-      const contractIdBytes = new Uint8Array(32).fill(10);
       return {
         ...common,
         status,
@@ -191,7 +190,7 @@ export function fakeRpc(opts: FakeRpcOptions = {}): FakeRpc {
           transactionEventsXdr: [],
           contractEventsXdr: [
             fake.txEvents.map((e) => ({
-              contractId: { value: contractIdBytes },
+              contractId: { value: new Uint8Array(32).fill(e.contractSeed ?? 10) },
               body: { type: "v0", v0: { topics: e.topics, data: e.data } },
             })),
           ],

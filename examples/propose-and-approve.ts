@@ -1,18 +1,15 @@
 /**
- * Propose a payment, check it against the policy, approve and execute it.
+ * Propose a payment, approve it and execute it.
  *
  *   npm run build
  *   STELLARSAFE_TREASURY_ID=C… TOKEN_ID=C… RECIPIENT=G… \
- *   PROPOSER_SECRET=S… APPROVER_SECRET=S… node examples/propose-and-approve.ts
+ *   PROPOSER_SECRET=S… APPROVER_SECRET=S… EXECUTOR_SECRET=S… \
+ *   node examples/propose-and-approve.ts
+ *
+ * One secret can be used for several roles if the member holds them.
  */
-import {
-  checkPayment,
-  formatAmount,
-  isContractError,
-  keypairSigner,
-  parseAmount,
-  StellarSafeClient,
-} from "@stellarsafe/sdk";
+import { createHash } from "node:crypto";
+import { formatAmount, keypairSigner, parseAmount, StellarSafeClient } from "@stellarsafe/sdk";
 
 const env = (name: string): string => {
   const v = process.env[name];
@@ -24,49 +21,45 @@ const client = new StellarSafeClient({ network: "testnet" });
 const safe = client.treasury(env("STELLARSAFE_TREASURY_ID"));
 const proposer = keypairSigner(env("PROPOSER_SECRET"));
 const approver = keypairSigner(env("APPROVER_SECRET"));
+const executor = keypairSigner(env("EXECUTOR_SECRET"));
 
-const { closeTime: now } = await client.getLedgerTime();
-const request = {
+const description = "SDK example payment";
+const payment = {
   token: env("TOKEN_ID"),
-  recipient: env("RECIPIENT"),
+  to: env("RECIPIENT"),
   amount: parseAmount("10"),
-  department: "ops",
-  memo: "SDK example payment",
-  expiresAt: now + 24n * 3600n,
+  department: 1,
 };
 
-// 1. Explain problems before spending fees.
-const [policy, spending] = await Promise.all([
-  safe.getPolicy(),
-  safe.getSpending(request.department, request.token),
-]);
-const violations = checkPayment(policy, request, { now, spent: spending.spent });
-if (violations.length > 0) {
-  for (const v of violations) console.error(`✗ ${v.code}: ${v.message}`);
-  process.exit(1);
+// 1. What is already spent is only checked at execution, so look first.
+const budget = await safe.getBudget(payment.department, payment.token);
+if (!budget || budget.remaining < payment.amount) {
+  throw new Error(`Department ${payment.department} has too little budget left`);
 }
 
 // 2. Prepare (simulates on-chain) and inspect before signing.
-const proposal = await safe.proposePayment({ proposer: proposer.address, ...request });
+const proposal = await safe.proposePayment({
+  proposer: proposer.address,
+  ...payment,
+  ttl: 24 * 3600,
+  // Keep the text off-chain; its hash proves what the approvers saw.
+  metadataHash: createHash("sha256").update(description).digest("hex"),
+});
 console.log(
   `Will create proposal #${proposal.result}, max fee ${formatAmount(BigInt(proposal.fee.total))} XLM`,
 );
 const { result: proposalId, hash } = await proposal.signAndSubmit(proposer);
 console.log(`Proposed #${proposalId} in ${hash}`);
 
-// 3. Approve and execute with a bound signer.
-const ops = safe.connect(approver);
-await ops.approvePayment({ proposalId });
-try {
-  const { hash: execHash, events } = await ops.executePayment({ proposalId });
+// 3. Approve with a bound signer, then ask the contract what is still missing.
+await safe.connect(approver).approve({ proposalId });
+const state = await safe.getProposalState(proposalId);
+if (state.blockedBy) {
+  console.log(`${state.approvals}/${state.required} approvals. ${state.blockedBy.message}`);
+} else {
+  const { hash: execHash, events } = await safe.connect(executor).execute({ proposalId });
   console.log(
     `Executed in ${execHash}`,
     events.map((e) => e.type),
   );
-} catch (err) {
-  if (isContractError(err, "InsufficientApprovals")) {
-    console.log("More approvals needed before execution.");
-  } else {
-    throw err;
-  }
 }

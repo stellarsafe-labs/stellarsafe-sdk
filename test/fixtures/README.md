@@ -9,7 +9,7 @@ It is used by:
 
 - `test/unit/contract-spec.test.ts` — checks the SDK against the interface
   spec embedded in the wasm.
-- `test/integration/lifecycle.e2e.test.ts` — deploys it to testnet.
+- `test/integration/e2e` — deploys it to testnet.
 
 To move to a new contract release, set `tag` and `wasm.sha256` in the lock file
 (the hash is in the release's `SHA256SUMS`), then run:

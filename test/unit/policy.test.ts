@@ -1,36 +1,32 @@
 import { describe, expect, it } from "vitest";
 import {
-  canApprove,
-  checkPayment,
-  getProposalState,
-  monthlyPeriod,
-  type PolicyConfig,
-  periodBounds,
-  periodIndex,
+  type InitConfig,
+  type KnownAction,
+  LIMITS,
   requiredApprovals,
-  THIRTY_DAYS_SECONDS,
   ValidationError,
-  validatePolicyConfig,
+  validateAction,
+  validateAssetPolicy,
+  validateBudget,
+  validateInitConfig,
+  validatePaymentTimelock,
 } from "../../src/index.js";
 import {
-  ADMIN,
-  APPROVER,
+  contractId,
+  DAY,
+  keypair,
+  makeInit,
   makePolicy,
-  makeProposal,
-  NOW,
-  PROPOSER,
   RECIPIENT,
   USDC,
 } from "../helpers/fixtures.js";
 
-const policy = makePolicy({
-  thresholds: [
-    { minAmount: 5_000n, approvals: 2 },
-    { minAmount: 50_000n, approvals: 3 },
-  ],
-});
+const tiers = (...list: [bigint, number][]) =>
+  list.map(([minAmount, approvals]) => ({ minAmount, approvals }));
 
 describe("requiredApprovals", () => {
+  const policy = makePolicy({ tiers: tiers([0n, 1], [5_000n, 2], [50_000n, 3]) });
+
   it.each([
     [1n, 1],
     [4_999n, 1],
@@ -41,144 +37,137 @@ describe("requiredApprovals", () => {
   ])("amount %s needs %i", (amount, n) => {
     expect(requiredApprovals(policy, amount)).toBe(n);
   });
-
-  it("picks the highest matching tier regardless of order", () => {
-    const reversed = { ...policy, thresholds: [...policy.thresholds].reverse() };
-    expect(requiredApprovals(reversed, 60_000n)).toBe(3);
-  });
 });
 
-describe("periods", () => {
-  const period = { anchor: 1_000n, length: 100n };
-  it("computes index and bounds", () => {
-    expect(periodIndex(period, 1_000n)).toBe(0n);
-    expect(periodIndex(period, 1_099n)).toBe(0n);
-    expect(periodIndex(period, 1_100n)).toBe(1n);
-    expect(periodIndex(period, 500n)).toBe(0n);
-    expect(periodBounds(period, 1_250n)).toEqual({ index: 2n, start: 1_200n, end: 1_300n });
-  });
-
-  it("rejects zero-length periods", () => {
-    expect(() => periodIndex({ anchor: 0n, length: 0n }, 1n)).toThrow(ValidationError);
-  });
-
-  it("monthlyPeriod is 30 days", () => {
-    expect(monthlyPeriod(5n)).toEqual({ anchor: 5n, length: THIRTY_DAYS_SECONDS });
-  });
-});
-
-describe("getProposalState", () => {
-  it.each([
-    [{}, "pending"],
-    [{ approvals: [APPROVER.publicKey()] }, "ready"],
-    [{ status: "Executed" as const }, "executed"],
-    [{ status: "Cancelled" as const }, "cancelled"],
-    [{ expiresAt: NOW - 1n }, "expired"],
-    [{ policyVersion: 0 }, "stale"],
-  ])("case %# → %s", (overrides, state) => {
-    expect(getProposalState(makeProposal(overrides), NOW, 1)).toBe(state);
-  });
-
-  it("is still valid at exactly expiresAt", () => {
-    expect(getProposalState(makeProposal({ expiresAt: NOW }), NOW, 1)).toBe("pending");
-  });
-});
-
-describe("canApprove", () => {
-  const members = [
-    { address: ADMIN.publicKey(), role: "Admin" as const },
-    { address: APPROVER.publicKey(), role: "Approver" as const },
-    { address: PROPOSER.publicKey(), role: "Proposer" as const },
-  ];
-  it("requires approver role and no prior approval", () => {
-    const p = makeProposal({ approvals: [ADMIN.publicKey()] });
-    expect(canApprove(p, members, APPROVER.publicKey())).toBe(true);
-    expect(canApprove(p, members, ADMIN.publicKey())).toBe(false);
-    expect(canApprove(p, members, PROPOSER.publicKey())).toBe(false);
-    expect(canApprove(p, members, RECIPIENT)).toBe(false);
-  });
-});
-
-describe("checkPayment", () => {
-  const ok = {
-    token: USDC,
-    recipient: RECIPIENT,
-    amount: 1_000n,
-    department: "ops",
-    memo: "",
-    expiresAt: NOW + 3_600n,
-  };
-
-  it("passes a compliant payment", () => {
-    expect(checkPayment(policy, ok, { now: NOW })).toEqual([]);
+describe("validateAssetPolicy", () => {
+  it("accepts equal approvals in consecutive tiers and a tier at the cap", () => {
+    const policy = { maxAmount: 10n, tiers: tiers([0n, 1], [5n, 1], [10n, 2]) };
+    expect(() => validateAssetPolicy(policy)).not.toThrow();
   });
 
   it.each([
-    [{ amount: 0n }, "InvalidAmount"],
-    [{ token: ADMIN.publicKey() }, "TokenNotAllowed"],
-    [{ recipient: ADMIN.publicKey() }, "RecipientNotAllowed"],
-    [{ expiresAt: NOW }, "InvalidExpiry"],
-    [{ expiresAt: NOW + 604_801n }, "InvalidExpiry"],
-    [{ department: "marketing" }, "SpendingLimitExceeded"],
-    [{ amount: 10_000_000_001n }, "SpendingLimitExceeded"],
-  ])("case %# → %s", (overrides, code) => {
-    const codes = checkPayment(policy, { ...ok, ...overrides }, { now: NOW }).map((v) => v.code);
-    expect(codes).toContain(code);
-  });
-
-  it("accounts for already-spent amounts", () => {
-    const v = checkPayment(policy, ok, { now: NOW, spent: 10_000_000_000n });
-    expect(v.map((x) => x.code)).toEqual(["SpendingLimitExceeded"]);
-  });
-
-  it("skips allowlists when disabled or empty", () => {
-    const open = makePolicy({ recipientAllowlistEnabled: false, allowedTokens: [] });
-    expect(checkPayment(open, { ...ok, recipient: ADMIN.publicKey() }, { now: NOW })).toEqual([]);
+    ["no cap", { maxAmount: 0n }, /maxAmount/],
+    ["no tiers", { tiers: [] }, /1 to 8 tiers/],
+    [
+      "nine tiers",
+      { tiers: tiers(...Array.from({ length: 9 }, (_, i): [bigint, number] => [BigInt(i), 1])) },
+      /1 to 8 tiers/,
+    ],
+    ["first tier above 0", { tiers: tiers([1n, 1]) }, /tiers\[0\]\.minAmount must be 0/],
+    ["zero approvals", { tiers: tiers([0n, 0]) }, /at least 1/],
+    ["unsorted tiers", { tiers: tiers([0n, 1], [9n, 2], [5n, 3]) }, /tiers\[2\]\.minAmount/],
+    ["repeated tier", { tiers: tiers([0n, 1], [0n, 2]) }, /tiers\[1\]\.minAmount/],
+    ["fewer approvals for more", { tiers: tiers([0n, 2], [5n, 1]) }, /tiers\[1\]\.approvals/],
+    ["tier above the cap", { maxAmount: 4n, tiers: tiers([0n, 1], [5n, 1]) }, /maxAmount/],
+  ])("rejects %s", (_name, overrides, message) => {
+    expect(() => validateAssetPolicy(makePolicy(overrides))).toThrow(ValidationError);
+    expect(() => validateAssetPolicy(makePolicy(overrides))).toThrow(message);
   });
 });
 
-describe("validatePolicyConfig", () => {
-  const { version: _v, updatedAt: _u, ...base } = makePolicy();
-  const valid: PolicyConfig = base;
+describe("validateBudget", () => {
+  const fixed = (seconds: bigint) => ({ limit: 1n, period: { type: "Fixed" as const, seconds } });
+
+  it("checks the limit and the bounds of fixed periods", () => {
+    expect(() => validateBudget({ limit: 1n, period: { type: "CalendarQuarter" } })).not.toThrow();
+    expect(() => validateBudget(fixed(3_600n))).not.toThrow();
+    expect(() => validateBudget(fixed(366n * DAY))).not.toThrow();
+    expect(() => validateBudget(fixed(3_599n))).toThrow(/period\.seconds/);
+    expect(() => validateBudget(fixed(366n * DAY + 1n))).toThrow(/period\.seconds/);
+    expect(() => validateBudget({ limit: 0n, period: { type: "CalendarMonth" } })).toThrow(/limit/);
+  });
+});
+
+describe("validatePaymentTimelock", () => {
+  it("needs a positive amount and 1 second to 30 days", () => {
+    expect(() => validatePaymentTimelock({ delayFrom: 1n, delay: 30n * DAY })).not.toThrow();
+    expect(() => validatePaymentTimelock({ delayFrom: 0n, delay: 1n })).toThrow(/delayFrom/);
+    expect(() => validatePaymentTimelock({ delayFrom: 1n, delay: 0n })).toThrow(/delay/);
+    expect(() => validatePaymentTimelock({ delayFrom: 1n, delay: 30n * DAY + 1n })).toThrow(
+      /delay/,
+    );
+  });
+});
+
+describe("validateAction", () => {
+  it.each<[KnownAction, boolean]>([
+    [{ type: "Payment", token: USDC, to: RECIPIENT, amount: 0n, department: 1 }, false],
+    [{ type: "Payment", token: USDC, to: RECIPIENT, amount: 1n, department: 1 }, true],
+    [{ type: "SetGovernanceThreshold", threshold: 0 }, false],
+    [{ type: "SetGovernanceThreshold", threshold: 1 }, true],
+    [{ type: "SetMaxProposalTtl", seconds: 3_599n }, false],
+    [{ type: "SetMaxProposalTtl", seconds: 90n * DAY }, true],
+    [{ type: "SetGovernanceDelay", seconds: 0n }, true],
+    [{ type: "SetGovernanceDelay", seconds: 30n * DAY + 1n }, false],
+    [{ type: "SetAssetPolicy", token: USDC, policy: makePolicy({ tiers: [] }) }, false],
+    [
+      {
+        type: "SetBudget",
+        department: 1,
+        token: USDC,
+        budget: { limit: 0n, period: { type: "CalendarMonth" } },
+      },
+      false,
+    ],
+    [{ type: "SetPaymentTimelock", token: USDC, timelock: { delayFrom: 0n, delay: 1n } }, false],
+    [{ type: "Unpause" }, true],
+  ])("case %#", (action, valid) => {
+    if (valid) expect(() => validateAction(action)).not.toThrow();
+    else expect(() => validateAction(action)).toThrow(ValidationError);
+  });
+});
+
+describe("validateInitConfig", () => {
+  const budget = makeInit().budgets[0] as InitConfig["budgets"][number];
+  const asset = (i: number, count: number) => ({
+    token: contractId(i),
+    policy: makePolicy({
+      tiers: tiers(...Array.from({ length: count }, (_, t): [bigint, number] => [BigInt(t), 1])),
+    }),
+  });
 
   it("accepts a valid config", () => {
-    expect(() => validatePolicyConfig(valid)).not.toThrow();
-    expect(() => validatePolicyConfig(valid, 2)).not.toThrow();
+    expect(() => validateInitConfig(makeInit())).not.toThrow();
   });
 
-  it.each<[string, Partial<PolicyConfig>]>([
-    ["defaultApprovals 0", { defaultApprovals: 0 }],
-    ["threshold approvals 0", { thresholds: [{ minAmount: 1n, approvals: 0 }] }],
-    ["threshold minAmount 0", { thresholds: [{ minAmount: 0n, approvals: 1 }] }],
+  it.each<[string, Partial<InitConfig>, RegExp]>([
+    ["no members", { members: [] }, /members/],
     [
-      "duplicate thresholds",
+      "51 members",
       {
-        thresholds: [
-          { minAmount: 1n, approvals: 1 },
-          { minAmount: 1n, approvals: 2 },
-        ],
+        members: Array.from({ length: 51 }, (_, i) => ({
+          address: keypair(i + 1).publicKey(),
+          roles: 7,
+        })),
       },
+      /members/,
     ],
-    ["bad recipient", { allowedRecipients: ["nope"] }],
-    ["bad token", { allowedTokens: ["nope"] }],
-    ["bad department", { departmentLimits: [{ department: "a b", token: USDC, limit: 1n }] }],
-    ["negative limit", { departmentLimits: [{ department: "ops", token: USDC, limit: -1n }] }],
+    ["no executor", { members: [{ address: RECIPIENT, roles: 3 }] }, /at least one Executor/],
+    ["unreachable governance threshold", { governanceThreshold: 3 }, /governanceThreshold/],
+    ["zero governance threshold", { governanceThreshold: 0 }, /governanceThreshold/],
+    ["delay as long as the ttl", { governanceDelay: 7n * DAY }, /shorter than maxProposalTtl/],
+    ["ttl below an hour", { maxProposalTtl: 3_599n }, /maxProposalTtl/],
     [
-      "duplicate limit",
-      {
-        departmentLimits: [
-          { department: "ops", token: USDC, limit: 1n },
-          { department: "ops", token: USDC, limit: 2n },
-        ],
-      },
+      "unreachable tier",
+      { assetPolicies: [{ token: USDC, policy: makePolicy({ tiers: tiers([0n, 3]) }) }] },
+      /only 2 approvers/,
     ],
-    ["zero period", { period: { anchor: 0n, length: 0n } }],
-    ["zero ttl", { maxProposalTtl: 0n }],
-  ])("rejects %s", (_name, overrides) => {
-    expect(() => validatePolicyConfig({ ...valid, ...overrides })).toThrow(ValidationError);
+    ["bad budget", { budgets: [{ ...budget, budget: { ...budget.budget, limit: 0n } }] }, /limit/],
+    ["21 budgets", { budgets: Array(21).fill(budget) }, /budgets/],
+    ["21 recipients", { allowlist: Array(21).fill(RECIPIENT) }, /allowlist/],
+    ["21 assets", { assetPolicies: Array.from({ length: 21 }, (_, i) => asset(i, 1)) }, /assetPol/],
+    [
+      "61 tiers",
+      { assetPolicies: [...Array.from({ length: 7 }, (_, i) => asset(i, 8)), asset(9, 5)] },
+      /tiers over all/,
+    ],
+  ])("rejects %s", (_name, overrides, message) => {
+    expect(() => validateInitConfig(makeInit(overrides))).toThrow(ValidationError);
+    expect(() => validateInitConfig(makeInit(overrides))).toThrow(message);
   });
 
-  it("rejects unreachable thresholds when approver count is known", () => {
-    expect(() => validatePolicyConfig(valid, 1)).toThrow(/only 1 approvers/);
+  it("exposes the contract's limits", () => {
+    expect(Object.isFrozen(LIMITS)).toBe(true);
+    expect(LIMITS.proposalRetention).toBe(30n * DAY);
   });
 });

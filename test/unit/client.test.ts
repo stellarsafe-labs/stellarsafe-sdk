@@ -1,9 +1,23 @@
 import { Networks, rpc as stellarRpc, xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { enc } from "../../src/codec.js";
-import { NETWORKS, StellarSafeClient, StellarSafeError } from "../../src/index.js";
+import {
+  encodeInitConfig,
+  keypairSigner,
+  NETWORKS,
+  StellarSafeClient,
+  StellarSafeError,
+} from "../../src/index.js";
 import { fakeRpc } from "../helpers/fake-rpc.js";
-import { ADMIN, APPROVER, contractId, makePolicy, TREASURY_ID } from "../helpers/fixtures.js";
+import {
+  APPROVER,
+  contractId,
+  HASH,
+  makeInit,
+  PROPOSER,
+  TREASURY_ID,
+  USDC,
+} from "../helpers/fixtures.js";
 
 describe("StellarSafeClient configuration", () => {
   it("uses the testnet defaults", () => {
@@ -97,8 +111,8 @@ function rawEvent(id: string, name: string, ledger: number) {
     operationIndex: 0,
     txHash: "ab".repeat(32),
     contractId: { contractId: () => TREASURY_ID } as never,
-    topic: [enc.symbol("stellarsafe"), enc.symbol(name)],
-    value: enc.u32(ledger),
+    topic: [enc.symbol(name)],
+    value: enc.struct({ from: enc.u32(1), to: enc.u32(ledger) }),
   };
 }
 
@@ -114,12 +128,12 @@ function page(events: ReturnType<typeof rawEvent>[], cursor: string) {
 }
 
 describe("getEvents", () => {
-  it("decodes StellarSafe events and skips others", async () => {
+  it("decodes known events and skips others", async () => {
     const rpc = fakeRpc();
     rpc.eventPages = [
       page(
         [
-          rawEvent("1", "policy_updated", 5),
+          rawEvent("1", "storage_migrated", 5),
           { ...rawEvent("2", "x", 6), topic: [enc.symbol("transfer")] },
         ],
         "c1",
@@ -131,8 +145,8 @@ describe("getEvents", () => {
     expect(res.oldestLedger).toBe(10);
     expect(res.events).toEqual([
       {
-        type: "policy_updated",
-        data: { version: 5 },
+        type: "storage_migrated",
+        data: { from: 1, to: 5 },
         meta: {
           id: "1",
           contractId: TREASURY_ID,
@@ -149,7 +163,11 @@ describe("getEvents", () => {
     const rpc = fakeRpc();
     const c = new StellarSafeClient({ network: "testnet", rpc });
     const ids = Array.from({ length: 7 }, (_, i) => contractId(100 + i));
-    await c.getEvents({ contractIds: ids, cursor: "abc", types: ["approved", "executed"] });
+    await c.getEvents({
+      contractIds: ids,
+      cursor: "abc",
+      types: ["proposal_approved", "proposal_executed"],
+    });
     const req = rpc.eventRequests[0];
     expect(req?.cursor).toBe("abc");
     expect(req?.filters).toHaveLength(2);
@@ -185,9 +203,9 @@ describe("streamEvents", () => {
   it("pages through events with cursors and polls when caught up", async () => {
     const rpc = fakeRpc();
     rpc.eventPages = [
-      page([rawEvent("1", "policy_updated", 1), rawEvent("2", "policy_updated", 2)], "c1"),
+      page([rawEvent("1", "storage_migrated", 1), rawEvent("2", "storage_migrated", 2)], "c1"),
       page([], "c2"),
-      page([rawEvent("3", "policy_updated", 3)], "c3"),
+      page([rawEvent("3", "storage_migrated", 3)], "c3"),
     ];
     const c = new StellarSafeClient({ network: "testnet", rpc });
     const ac = new AbortController();
@@ -212,12 +230,12 @@ describe("streamEvents", () => {
 
   it("resumes from a cursor", async () => {
     const rpc = fakeRpc();
-    rpc.eventPages = [page([rawEvent("9", "policy_updated", 9)], "c9")];
+    rpc.eventPages = [page([rawEvent("9", "storage_migrated", 9)], "c9")];
     const c = new StellarSafeClient({ network: "testnet", rpc });
     const it = c.streamEvents({
       contractIds: [TREASURY_ID],
       cursor: "c8",
-      types: ["policy_updated"],
+      types: ["storage_migrated"],
     });
     const first = await it.next();
     expect(first.value?.meta.id).toBe("9");
@@ -227,11 +245,6 @@ describe("streamEvents", () => {
 });
 
 describe("deployment", () => {
-  const policyConfig = (() => {
-    const { version: _v, updatedAt: _u, ...rest } = makePolicy();
-    return rest;
-  })();
-
   function deployRpc() {
     const rpc = fakeRpc({
       handlers: {
@@ -245,28 +258,27 @@ describe("deployment", () => {
   it("uploads wasm and returns the hash", async () => {
     const { client } = deployRpc();
     const tx = await client.uploadWasm(new Uint8Array([0, 97, 115, 109]), {
-      source: ADMIN.publicKey(),
+      source: PROPOSER.publicKey(),
     });
     expect(tx.result).toBe("ab".repeat(32));
     await expect(
-      client.uploadWasm(new Uint8Array(), { source: ADMIN.publicKey() }),
+      client.uploadWasm(new Uint8Array(), { source: PROPOSER.publicKey() }),
     ).rejects.toThrow(/non-empty/);
   });
 
-  it("deploys a treasury with constructor arguments", async () => {
+  const source = PROPOSER.publicKey();
+
+  it("deploys a treasury with the constructor argument", async () => {
     const { client, rpc } = deployRpc();
-    const tx = await client.deployTreasury({
-      wasmHash: "ab".repeat(32),
-      admin: ADMIN.publicKey(),
-      name: "Acme",
-      members: [{ address: APPROVER.publicKey(), role: "Approver" }],
-      policy: policyConfig,
-      salt: "01".repeat(32),
-    });
+    const tx = await client.deployTreasury(
+      { wasmHash: HASH, init: makeInit(), salt: "01".repeat(32) },
+      { source },
+    );
     expect(tx.result).toBe(TREASURY_ID);
-    expect(tx.transaction.source).toBe(ADMIN.publicKey());
-    const args = rpc.calls.at(-1)?.args ?? [];
-    expect(args.map((a) => a.type)).toEqual(["scvAddress", "scvString", "scvVec", "scvMap"]);
+    expect(tx.transaction.source).toBe(source);
+    expect(rpc.calls.at(-1)?.args.map((a) => a.toXdr("base64"))).toEqual([
+      encodeInitConfig(makeInit()).toXdr("base64"),
+    ]);
     const op = tx.transaction.operations[0];
     if (op?.type !== "invokeHostFunction" || op.func.type !== "hostFunctionTypeCreateContractV2") {
       throw new Error("expected createContractV2");
@@ -277,47 +289,38 @@ describe("deployment", () => {
 
   it("generates a random salt by default", async () => {
     const { client } = deployRpc();
-    const params = {
-      wasmHash: "ab".repeat(32),
-      admin: ADMIN.publicKey(),
-      name: "Acme",
-      members: [{ address: APPROVER.publicKey(), role: "Approver" as const }],
-      policy: policyConfig,
-    };
-    const a = await client.deployTreasury(params);
-    const b = await client.deployTreasury(params);
+    const params = { wasmHash: HASH, init: makeInit() };
+    const a = await client.deployTreasury(params, { source });
+    const b = await client.deployTreasury(params, { source });
     expect(a.hash).not.toBe(b.hash);
+  });
+
+  it("decodes the new treasury's events", async () => {
+    const { client, rpc } = deployRpc();
+    rpc.txEvents = [
+      {
+        topics: [enc.symbol("storage_migrated")],
+        data: enc.struct({ from: enc.u32(1), to: enc.u32(2) }),
+      },
+    ];
+    const tx = await client.deployTreasury({ wasmHash: HASH, init: makeInit() }, { source });
+    const res = await tx.signAndSubmit(keypairSigner(PROPOSER), { pollIntervalMs: 1 });
+    expect(res.events.map((e) => e.meta.contractId)).toEqual([TREASURY_ID]);
   });
 
   it("validates deployment parameters locally", async () => {
     const { client, rpc } = deployRpc();
-    const base = {
-      wasmHash: "ab".repeat(32),
-      admin: ADMIN.publicKey(),
-      name: "Acme",
-      members: [{ address: APPROVER.publicKey(), role: "Approver" as const }],
-      policy: policyConfig,
-    };
-    await expect(client.deployTreasury({ ...base, members: [] })).rejects.toThrow(
-      /only 1 approvers/,
+    const deploy = (params: object, src = source) =>
+      client.deployTreasury({ wasmHash: HASH, init: makeInit(), ...params }, { source: src });
+    await expect(deploy({ wasmHash: "abcd" })).rejects.toThrow(/32 bytes/);
+    await expect(deploy({ wasmHash: "zz".repeat(32) })).rejects.toThrow(/hex/);
+    await expect(deploy({ salt: "00" })).rejects.toThrow(/32 bytes/);
+    await expect(deploy({}, USDC)).rejects.toThrow(/source must be a valid account/);
+    await expect(deploy({ init: makeInit({ governanceThreshold: 3 }) })).rejects.toThrow(
+      /governanceThreshold/,
     );
-    await expect(client.deployTreasury({ ...base, wasmHash: "abcd" })).rejects.toThrow(/32 bytes/);
-    await expect(client.deployTreasury({ ...base, wasmHash: "zz".repeat(32) })).rejects.toThrow(
-      /hex/,
-    );
-    await expect(client.deployTreasury({ ...base, salt: "00" })).rejects.toThrow(/32 bytes/);
-    await expect(
-      client.deployTreasury({
-        ...base,
-        members: [{ address: ADMIN.publicKey(), role: "Approver" }],
-      }),
-    ).rejects.toThrow(/listed twice/);
-    await expect(
-      client.deployTreasury({
-        ...base,
-        members: [{ address: APPROVER.publicKey(), role: "Owner" as never }],
-      }),
-    ).rejects.toThrow(/role must be one of/);
+    const twice = [...makeInit().members, { address: source, roles: ["Guardian" as const] }];
+    await expect(deploy({ init: makeInit({ members: twice }) })).rejects.toThrow(/same address/);
     expect(rpc.calls).toHaveLength(0);
   });
 });

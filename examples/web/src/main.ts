@@ -1,12 +1,12 @@
 import {
-  canApprove,
-  checkPayment,
   formatAmount,
-  getProposalState,
+  hasRole,
   NETWORKS,
   type PreparedTransaction,
   type Proposal,
+  type ProposalState,
   parseAmount,
+  roleNames,
   StellarSafeClient,
   type TransactionResult,
   type TransactionSigner,
@@ -33,7 +33,8 @@ const client = new StellarSafeClient({
 
 let signer: TransactionSigner | undefined;
 let snapshot: TreasurySnapshot | undefined;
-let ledgerNow = 0n;
+/** Live state of each open proposal in `snapshot`, by id. */
+let states = new Map<bigint, ProposalState>();
 
 // ---------------------------------------------------------------- DOM helpers
 
@@ -128,71 +129,65 @@ function requireSigner(): TransactionSigner {
 // ------------------------------------------------------------------- treasury
 
 async function loadTreasury(contractId: string, minLedger?: number): Promise<void> {
-  const [snap, time] = await Promise.all([
-    client.getTreasury(contractId, minLedger ? { minLedger } : undefined),
-    client.getLedgerTime(),
-  ]);
+  const opts = minLedger ? { minLedger } : {};
+  const snap = await client.getTreasury(contractId, opts);
+  const safe = client.treasury(contractId);
+  const open = snap.recentProposals.filter((p) => p.status === "Pending");
+  states = new Map(
+    await Promise.all(
+      open.map(async (p) => [p.id, await safe.getProposalState(p.id, opts)] as const),
+    ),
+  );
   snapshot = snap;
-  ledgerNow = time.closeTime;
   const url = new URL(location.href);
   url.searchParams.set("treasury", contractId);
   history.replaceState(null, "", url);
-  $("departments").replaceChildren(
-    ...[...new Set(snap.policy.departmentLimits.map((l) => l.department))].map((d) =>
-      el("option", { value: d }),
-    ),
-  );
 }
 
 function renderTreasury(snap: TreasurySnapshot): void {
-  const { config, policy, members, pendingProposals } = snap;
+  const { config, members, assets, balances } = snap;
+  const open = snap.recentProposals.filter((p) => states.get(p.id)?.status === "Pending");
   const me = signer?.address;
-  const myRole = members.find((m) => m.address === me)?.role;
+  const mine = members.find((m) => m.address === me);
 
-  const policyRows: [string, Child][] = [
-    ["Version", String(policy.version)],
-    ["Default approvals", String(policy.defaultApprovals)],
+  const rows: [string, Child][] = [
+    ["Payments", config.paused ? "paused" : "active"],
+    ["Recipient allowlist", config.allowlistEnabled ? "on" : "off"],
     [
-      "Thresholds",
-      policy.thresholds.length
-        ? policy.thresholds
-            .map((t) => `≥ ${formatAmount(t.minAmount)} → ${t.approvals} approvals`)
-            .join("; ")
-        : "none",
+      "Governance",
+      `${config.governanceThreshold} approvals, then a ${config.governanceDelay}s timelock`,
     ],
-    [
-      "Recipient allowlist",
-      policy.recipientAllowlistEnabled
-        ? el("span", {}, ...policy.allowedRecipients.flatMap((r) => [addr(r), " "]))
-        : "off",
-    ],
-    [
-      "Allowed tokens",
-      policy.allowedTokens.length
-        ? el("span", {}, ...policy.allowedTokens.flatMap((t) => [addr(t), " "]))
-        : "any",
-    ],
-    [
-      "Department limits",
-      el(
-        "span",
-        {},
-        ...policy.departmentLimits.flatMap((l) => [
-          `${l.department}: ${formatAmount(l.limit)} of `,
-          addr(l.token),
-          el("br"),
-        ]),
-      ),
-    ],
-    ["Period", `${Number(policy.period.length) / 86_400} days`],
-    ["Max proposal lifetime", `${Number(policy.maxProposalTtl) / 3_600} hours`],
+    ["Max proposal lifetime", `${Number(config.maxProposalTtl) / 3_600} hours`],
+    ...assets.map(({ token, policy, timelock }): [string, Child] => {
+      const held = balances.find((b) => b.token === token)?.balance;
+      return [
+        "Token",
+        el(
+          "span",
+          {},
+          addr(token),
+          `: ${held === undefined ? "balance unavailable" : `holds ${formatAmount(held)}`}`,
+          `; at most ${formatAmount(policy.maxAmount)} per payment; `,
+          policy.tiers
+            .map((t) => `from ${formatAmount(t.minAmount)} → ${t.approvals} approvals`)
+            .join(", "),
+          timelock ? `; ${timelock.delay}s timelock from ${formatAmount(timelock.delayFrom)}` : "",
+        ),
+      ];
+    }),
   ];
 
   $("treasury").replaceChildren(
-    el("h3", {}, `${config.name} `, el("small", {}, `(ledger ${snap.ledger})`)),
-    el("p", {}, me ? `Your role: ${myRole ?? "not a member"}` : "Connect a wallet to act."),
-    el("h4", {}, "Policy"),
-    el("dl", {}, ...policyRows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+    el("h3", {}, addr(snap.contractId), el("small", {}, ` (ledger ${snap.ledger})`)),
+    el(
+      "p",
+      {},
+      me
+        ? `Your roles: ${mine ? roleNames(mine.roles).join(", ") : "not a member"}`
+        : "Connect a wallet to act.",
+    ),
+    el("h4", {}, "Rules"),
+    el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
     el("h4", {}, `Members (${members.length})`),
     el(
       "table",
@@ -201,13 +196,13 @@ function renderTreasury(snap: TreasurySnapshot): void {
         el(
           "tr",
           {},
-          el("td", {}, m.role),
+          el("td", {}, roleNames(m.roles).join(", ")),
           el("td", { class: "mono" }, m.address, m.address === me ? " (you)" : ""),
         ),
       ),
     ),
-    el("h4", {}, `Pending proposals (${pendingProposals.length})`),
-    pendingProposals.length ? proposalTable(snap, pendingProposals) : el("p", {}, "None."),
+    el("h4", {}, `Open proposals (${open.length})`),
+    open.length ? proposalTable(snap, open) : el("p", {}, "None."),
   );
 }
 
@@ -215,31 +210,27 @@ function proposalTable(snap: TreasurySnapshot, proposals: readonly Proposal[]): 
   const header = el(
     "tr",
     {},
-    ...["#", "Amount", "To", "Dept", "Memo", "Approvals", "State", ""].map((h) => el("th", {}, h)),
+    ...["#", "Action", "To", "Dept", "Approvals", "Waiting for", ""].map((h) => el("th", {}, h)),
   );
   const rows = proposals.map((p) => {
-    const state = getProposalState(p, ledgerNow, snap.policy.version);
+    const state = states.get(p.id);
+    const payment = p.action.type === "Payment" ? p.action : undefined;
     const button = el("button", { type: "button" }, "Approve") as HTMLButtonElement;
-    const allowed = signer !== undefined && canApprove(p, snap.members, signer.address);
-    button.disabled = !allowed || state !== "pending";
-    button.title = !signer
-      ? "Connect a wallet"
-      : !allowed
-        ? "You are not an approver or already approved"
-        : state !== "pending"
-          ? `Proposal is ${state}`
-          : "";
+    const me = snap.members.find((m) => m.address === signer?.address);
+    // Someone who already approved gets AlreadyApproved from the simulation:
+    // an old approval may have stopped counting, and then renewing it is right.
+    button.disabled = me === undefined || !hasRole(me.roles, "Approver");
+    button.title = !signer ? "Connect a wallet" : button.disabled ? "You are not an approver" : "";
     button.addEventListener("click", () => action(() => approve(snap.contractId, p.id)));
     return el(
       "tr",
       {},
       el("td", {}, String(p.id)),
-      el("td", {}, formatAmount(p.amount)),
-      el("td", {}, addr(p.recipient)),
-      el("td", {}, p.department),
-      el("td", {}, p.memo),
-      el("td", {}, `${p.approvals.length}/${p.requiredApprovals}`),
-      el("td", {}, state),
+      el("td", {}, payment ? `Pay ${formatAmount(payment.amount)}` : p.action.type),
+      el("td", {}, payment ? addr(payment.to) : ""),
+      el("td", {}, payment ? String(payment.department) : ""),
+      el("td", {}, `${state?.approvals}/${state?.required}`),
+      el("td", {}, state?.blockedBy?.message ?? "Nothing: ready to execute"),
       el("td", {}, button),
     );
   });
@@ -341,6 +332,12 @@ function reportSuccess<T>(what: string, result: TransactionResult<T>): void {
 
 // ------------------------------------------------------------------- propose
 
+/** The description stays off-chain; its hash proves what approvers were shown. */
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 $<HTMLFormElement>("propose-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const form = new FormData(e.currentTarget as HTMLFormElement);
@@ -348,42 +345,40 @@ $<HTMLFormElement>("propose-form").addEventListener("submit", (e) => {
   void action(async () => {
     const member = requireSigner();
     if (!snapshot) throw new Error("Load a treasury first.");
-    const { contractId, policy } = snapshot;
+    const { contractId } = snapshot;
     const safe = client.treasury(contractId);
-    const { closeTime } = await client.getLedgerTime();
 
-    const request = {
+    const payment = {
       token: field("token"),
-      recipient: field("recipient"),
+      to: field("recipient"),
       amount: parseAmount(field("amount")),
-      department: field("department"),
-      memo: field("memo"),
-      expiresAt: closeTime + BigInt(field("hours")) * 3600n,
+      department: Number(field("department")),
     };
 
-    // Advisory pre-check, so the user sees problems before paying anything.
-    // We still simulate below, so the contract's own error is shown by name.
-    const spending = await safe
-      .getSpending(request.department, request.token)
-      .catch(() => undefined);
-    const violations = checkPayment(policy, request, {
-      now: closeTime,
-      ...(spending ? { spent: spending.spent } : {}),
-    });
+    // The simulation below reports every broken rule by name, except spending
+    // so far, which the contract only checks at execution. So warn about that.
+    const budget = await safe.getBudget(payment.department, payment.token);
     $("violations").replaceChildren(
-      ...violations.map((v) => el("li", {}, `${v.code}: ${v.message}`)),
+      ...(budget && payment.amount > budget.remaining
+        ? [el("li", {}, `Only ${formatAmount(budget.remaining)} is left in this budget.`)]
+        : []),
     );
 
     showMessage("info", "Simulating proposal…");
     const payer = feePayer();
     const tx = await safe.proposePayment(
-      { proposer: member.address, ...request },
+      {
+        proposer: member.address,
+        ...payment,
+        ttl: BigInt(field("hours")) * 3600n,
+        metadataHash: await sha256(field("description")),
+      },
       payer ? { source: payer } : {},
     );
     const ok = await review(`Propose payment — will create proposal #${tx.result}`, [
-      ["Amount", formatAmount(request.amount)],
-      ["Recipient", request.recipient],
-      ["Department", request.department],
+      ["Amount", formatAmount(payment.amount)],
+      ["Recipient", payment.to],
+      ["Department", String(payment.department)],
       ...feeRows(tx),
     ]);
     if (!ok) return showMessage("info", "Cancelled. Nothing was signed.");
@@ -403,7 +398,7 @@ async function approve(contractId: string, proposalId: bigint): Promise<void> {
   showMessage("info", `Simulating approval of #${proposalId}…`);
   const tx = await client
     .treasury(contractId)
-    .approvePayment({ approver: member.address, proposalId }, payer ? { source: payer } : {});
+    .approve({ approver: member.address, proposalId }, payer ? { source: payer } : {});
   const ok = await review(`Approve proposal #${proposalId}`, feeRows(tx));
   if (!ok) return showMessage("info", "Cancelled. Nothing was signed.");
 

@@ -6,144 +6,222 @@
  * - Token amounts are `bigint` in the token's smallest unit (i128 on-chain).
  *   Use {@link parseAmount} / {@link formatAmount} to convert from decimals.
  * - Timestamps are `bigint` Unix seconds (u64 on-chain), matching ledger time.
- * - Proposal ids are `bigint` (u64 on-chain).
+ * - Durations are `bigint` seconds.
+ * - Proposal ids are `bigint` (u64 on-chain) and start at 0.
+ * - 32-byte hashes are hex strings.
  *
  * @module
  */
 
-import type { StellarSafeError } from "./errors.js";
+import type { ContractErrorName, StellarSafeError } from "./errors.js";
+import type { RoleMask, RolesInput } from "./roles.js";
 
 /** A Stellar address in strkey form (`G…` or `C…`). */
 export type Address = string;
 
-/**
- * Member roles. Roles are cumulative in the contract:
- * - `Proposer` may create payment proposals.
- * - `Approver` may additionally approve, revoke approvals and execute.
- * - `Admin` may additionally manage members and policy.
- */
-export type Role = "Proposer" | "Approver" | "Admin";
-
-/** All roles, lowest privilege first. */
-export const ROLES: readonly Role[] = Object.freeze(["Proposer", "Approver", "Admin"]);
-
 /** A treasury member. */
 export interface Member {
   readonly address: Address;
-  readonly role: Role;
+  /** Role bitmask; see {@link roleNames} and {@link hasRole}. */
+  readonly roles: RoleMask;
 }
 
-/**
- * Approval threshold tier: payments with `amount >= minAmount` need at least
- * `approvals` distinct approvals. The highest matching tier applies.
- */
-export interface ThresholdRule {
+/** Payments of at least `minAmount` need at least `approvals` approvals. */
+export interface ApprovalTier {
   readonly minAmount: bigint;
   readonly approvals: number;
 }
 
-/** Per-department, per-token spending limit for one accounting period. */
-export interface DepartmentLimit {
-  /** Department identifier, a Soroban `Symbol` (`[a-zA-Z0-9_]{1,32}`). */
-  readonly department: string;
-  /** Token contract address (e.g. the USDC Stellar Asset Contract). */
-  readonly token: Address;
-  /** Maximum total executed amount per period, in the token's smallest unit. */
-  readonly limit: bigint;
+/** Rules for paying out one token. A token without a policy cannot be spent. */
+export interface AssetPolicy {
+  /** Hard cap for a single payment. */
+  readonly maxAmount: bigint;
+  /**
+   * 1–8 tiers sorted by `minAmount`: strictly increasing, the first at 0,
+   * with non-decreasing `approvals`. The highest matching tier applies.
+   */
+  readonly tiers: readonly ApprovalTier[];
 }
 
 /**
- * Fixed-length accounting period. Period index for a ledger timestamp `t` is
- * `floor((t - anchor) / length)`; spending counters reset when the index changes.
- *
- * Calendar months cannot be computed cheaply on-chain, so "monthly" limits use
- * a fixed length (e.g. 30 days = 2_592_000 seconds) from a chosen anchor.
+ * Payments of at least `delayFrom` wait `delay` seconds after reaching their
+ * required approvals. Guardians can veto them in that time.
  */
-export interface SpendingPeriod {
-  /** Unix seconds at which period 0 starts. */
-  readonly anchor: bigint;
-  /** Period length in seconds (> 0). */
-  readonly length: bigint;
+export interface PaymentTimelock {
+  /** Smallest delayed amount (> 0). */
+  readonly delayFrom: bigint;
+  /** Seconds to wait: 1 second to 30 days, and below `maxProposalTtl`. */
+  readonly delay: bigint;
 }
 
-/** Policy fields set by admins via `set_policy`. */
-export interface PolicyConfig {
-  /** Approvals required when no {@link ThresholdRule} matches. Must be >= 1. */
-  readonly defaultApprovals: number;
-  /** Additional tiers for larger payments. */
-  readonly thresholds: readonly ThresholdRule[];
-  /** When `true`, payments may only go to {@link allowedRecipients}. */
-  readonly recipientAllowlistEnabled: boolean;
-  readonly allowedRecipients: readonly Address[];
-  /** Tokens the treasury may pay out. Empty means any token. */
-  readonly allowedTokens: readonly Address[];
-  /** Spending limits. Departments without a limit for a token cannot spend it. */
-  readonly departmentLimits: readonly DepartmentLimit[];
-  readonly period: SpendingPeriod;
-  /** Maximum lifetime of a proposal (expires_at - created_at), in seconds. */
-  readonly maxProposalTtl: bigint;
+/** Accounting period for department budgets. All periods are UTC. */
+export type Period =
+  | { readonly type: "CalendarMonth" }
+  /** Quarters start on 1 January, April, July and October. */
+  | { readonly type: "CalendarQuarter" }
+  /** Consecutive windows of `seconds` (1 hour to 366 days), aligned to the Unix epoch. */
+  | { readonly type: "Fixed"; readonly seconds: bigint }
+  /** A period kind added by a newer contract. Can be read but not written. */
+  | { readonly type: "Unknown"; readonly name: string };
+
+/** Spending limit for one (department, token) pair. */
+export interface Budget {
+  readonly limit: bigint;
+  readonly period: Period;
 }
 
-/** Policy as stored on-chain: config plus contract-assigned version metadata. */
-export interface Policy extends PolicyConfig {
-  /** Monotonic version. Bumped on every `set_policy`; approvals on older versions are void. */
-  readonly version: number;
-  /** Ledger timestamp of the last policy change. */
-  readonly updatedAt: bigint;
+/** A budget and what has been spent in the current window. */
+export interface BudgetStatus extends Budget {
+  /** Id of the current accounting window; see {@link budgetWindow}. */
+  readonly window: bigint;
+  readonly spent: bigint;
+  readonly remaining: bigint;
 }
 
-/** Stored proposal status. Expiry is derived from `expiresAt`, see {@link getProposalState}. */
-export type ProposalStatus = "Pending" | "Executed" | "Cancelled";
-
-/** Input for `propose_payment`. */
-export interface PaymentRequest {
+/** A budget as passed to the constructor. */
+export interface BudgetInit {
+  readonly department: number;
   readonly token: Address;
-  readonly recipient: Address;
+  readonly budget: Budget;
+}
+
+/** A payment out of the treasury. */
+export interface Payment {
+  readonly token: Address;
+  readonly to: Address;
   /** Amount in the token's smallest unit. Must be > 0. */
   readonly amount: bigint;
-  readonly department: string;
-  /** Free-form description stored on-chain (max 256 bytes). */
-  readonly memo: string;
-  /** Unix seconds after which the proposal can no longer be approved or executed. */
-  readonly expiresAt: bigint;
+  /** Department whose budget pays (u32). */
+  readonly department: number;
 }
 
-/** A payment proposal as stored on-chain. */
-export interface Proposal extends PaymentRequest {
+/** Everything a proposal can do. All variants except `Payment` are governance actions. */
+export type KnownAction =
+  | ({ readonly type: "Payment" } & Payment)
+  | { readonly type: "AddMember"; readonly member: Address; readonly roles: RoleMask }
+  | { readonly type: "UpdateMember"; readonly member: Address; readonly roles: RoleMask }
+  | { readonly type: "RemoveMember"; readonly member: Address }
+  | { readonly type: "SetGovernanceThreshold"; readonly threshold: number }
+  | { readonly type: "SetMaxProposalTtl"; readonly seconds: bigint }
+  | { readonly type: "SetAssetPolicy"; readonly token: Address; readonly policy: AssetPolicy }
+  | { readonly type: "RemoveAssetPolicy"; readonly token: Address }
+  | ({ readonly type: "SetBudget" } & BudgetInit)
+  | { readonly type: "RemoveBudget"; readonly department: number; readonly token: Address }
+  | { readonly type: "SetAllowlistEnabled"; readonly enabled: boolean }
+  | {
+      readonly type: "SetRecipientAllowed";
+      readonly recipient: Address;
+      readonly allowed: boolean;
+    }
+  | { readonly type: "Unpause" }
+  /** Replace the contract code. `wasmHash` is the hex hash of uploaded wasm. */
+  | { readonly type: "Upgrade"; readonly wasmHash: string }
+  | { readonly type: "SetGovernanceDelay"; readonly seconds: bigint }
+  /** When on, a member whose approval counts on a proposal cannot execute it. */
+  | { readonly type: "SetIndependentExecutor"; readonly enabled: boolean }
+  | {
+      readonly type: "SetPaymentTimelock";
+      readonly token: Address;
+      readonly timelock: PaymentTimelock;
+    }
+  | { readonly type: "RemovePaymentTimelock"; readonly token: Address };
+
+/** An action read from the chain. `Unknown` is an action added by a newer contract. */
+export type Action = KnownAction | { readonly type: "Unknown"; readonly name: string };
+
+/**
+ * Proposal status. The contract stores `Pending`, `Executed` and `Cancelled`;
+ * `Expired` is only reported by {@link ProposalState}.
+ */
+export type ProposalStatus = "Pending" | "Executed" | "Cancelled" | "Expired";
+
+/** An approval and the approval epoch it was given under. */
+export interface Approval {
+  readonly approver: Address;
+  /**
+   * The approval counts only while this is the proposal's current epoch.
+   * Changing a token's policy, budgets or timelock starts a new epoch for its
+   * payments; any executed governance action does so for governance proposals.
+   */
+  readonly epoch: number;
+}
+
+/** A proposal as stored on-chain. Use {@link ProposalState} for its live status. */
+export interface Proposal {
   readonly id: bigint;
   readonly proposer: Address;
+  readonly action: Action;
+  /** Hex SHA-256 of off-chain metadata (description, invoice, …), if any. */
+  readonly metadataHash: string | undefined;
   readonly createdAt: bigint;
-  /** Policy version in force when the proposal was created. */
-  readonly policyVersion: number;
-  /** Approvals required, fixed at proposal time from the policy thresholds. */
-  readonly requiredApprovals: number;
-  /** Distinct members who approved, in approval order. */
-  readonly approvals: readonly Address[];
+  /** Approvals and execution must happen strictly before this time. */
+  readonly expiresAt: bigint;
+  /** `Config.version` when the proposal was created (informational). */
+  readonly configVersion: number;
+  /** All recorded approvals, including ones that no longer count. */
+  readonly approvals: readonly Approval[];
+  /** End of the timelock, once it started. Ignored by the contract if `readyEpoch` is stale. */
+  readonly readyAt: bigint | undefined;
+  readonly readyEpoch: number;
   readonly status: ProposalStatus;
-  /** Ledger timestamp of execution or cancellation, if any. */
+  /** Time of execution or cancellation, if any. */
   readonly closedAt: bigint | undefined;
 }
 
-/** Treasury-wide configuration. */
-export interface TreasuryConfig {
-  /** Display name set at initialization. */
-  readonly name: string;
-  /** Number of proposals ever created (next id is `proposalCount + 1`). */
-  readonly proposalCount: bigint;
-  /** Contract interface version, for compatibility checks. */
-  readonly interfaceVersion: number;
+/** Why a proposal cannot be executed right now. */
+export interface BlockedReason {
+  /** Contract error code `execute` would fail with. */
+  readonly code: number;
+  /** Name of the error, or `undefined` if this SDK does not know the code. */
+  readonly name: ContractErrorName | undefined;
+  readonly message: string;
 }
 
-/** Amount spent by a department for a token in the current period. */
-export interface SpendingStatus {
-  readonly department: string;
-  readonly token: Address;
-  readonly periodIndex: bigint;
-  readonly spent: bigint;
-  /** Limit from the current policy, or `0n` if none is configured. */
-  readonly limit: bigint;
-  /** `max(limit - spent, 0)`. */
-  readonly remaining: bigint;
+/** Live status of a proposal under the current rules. */
+export interface ProposalState {
+  readonly status: ProposalStatus;
+  /** Approvals that count right now. */
+  readonly approvals: number;
+  /** Approvals required right now, or 0 if a policy check fails. */
+  readonly required: number;
+  /** When the timelock ends, if it is running or over. */
+  readonly readyAt: bigint | undefined;
+  /** `undefined` if the proposal can be executed now. */
+  readonly blockedBy: BlockedReason | undefined;
+}
+
+/** Treasury-wide configuration. */
+export interface Config {
+  /** Approvals every governance action needs. */
+  readonly governanceThreshold: number;
+  /** Seconds a governance proposal waits after reaching the threshold. */
+  readonly governanceDelay: bigint;
+  /** Longest allowed proposal lifetime in seconds. */
+  readonly maxProposalTtl: bigint;
+  /** When `true`, payments may only go to allowlisted recipients. */
+  readonly allowlistEnabled: boolean;
+  /** When `true`, no payment can be executed. */
+  readonly paused: boolean;
+  /** Raised by every executed governance action. */
+  readonly version: number;
+}
+
+/** Starting state of a treasury (the contract's constructor argument). */
+export interface InitConfig {
+  /** 1–50 members, with at least one proposer, one approver and one executor. */
+  readonly members: readonly { readonly address: Address; readonly roles: RolesInput }[];
+  readonly governanceThreshold: number;
+  /** Seconds; up to 30 days and shorter than `maxProposalTtl`. */
+  readonly governanceDelay: bigint;
+  /** Seconds; 1 hour to 90 days. */
+  readonly maxProposalTtl: bigint;
+  readonly allowlistEnabled: boolean;
+  /** Up to 20 recipients. Add more through governance. */
+  readonly allowlist: readonly Address[];
+  /** Up to 20 tokens and 60 tiers in total. */
+  readonly assetPolicies: readonly { readonly token: Address; readonly policy: AssetPolicy }[];
+  /** Up to 20 budgets. Add more through governance. */
+  readonly budgets: readonly BudgetInit[];
 }
 
 /**
@@ -168,15 +246,37 @@ export type TokenBalance =
       readonly error: StellarSafeError;
     };
 
-/** Everything needed to render a treasury, read in one call. */
+/** Payment rules of one token. */
+export interface AssetRules {
+  readonly token: Address;
+  readonly policy: AssetPolicy;
+  readonly timelock: PaymentTimelock | undefined;
+}
+
+/**
+ * A treasury's state, read in one call.
+ *
+ * Budgets and allowlisted recipients are missing because the contract has no
+ * view that lists them. Check single entries with `getBudget` and
+ * `isRecipientAllowed`, or rebuild the lists from events.
+ */
 export interface TreasurySnapshot {
   readonly contractId: Address;
-  readonly config: TreasuryConfig;
-  readonly policy: Policy;
+  readonly config: Config;
   readonly members: readonly Member[];
-  readonly pendingProposals: readonly Proposal[];
-  /** Balances of the tokens named in the policy; see `TreasuryClient.getBalances`. */
+  /** Tokens the treasury can pay out, with their rules. */
+  readonly assets: readonly AssetRules[];
+  /** Whether an approver of a proposal is barred from executing it. */
+  readonly independentExecutor: boolean;
+  /** Number of proposals ever created. */
+  readonly proposalCount: bigint;
+  /**
+   * The newest proposals (ids among the last 50), oldest first. Older ones
+   * can still be open: page through `listProposals` to be sure.
+   */
+  readonly recentProposals: readonly Proposal[];
+  /** Balances of the tokens in `assets`; see `TreasuryClient.getBalances`. */
   readonly balances: readonly TokenBalance[];
-  /** Ledger sequence the snapshot was simulated against. */
+  /** Newest ledger sequence the snapshot was simulated against. */
   readonly ledger: number;
 }

@@ -7,9 +7,6 @@ export const I128_MIN = -(1n << 127n);
 export const U64_MAX = (1n << 64n) - 1n;
 export const U32_MAX = 0xffff_ffff;
 
-const SYMBOL_RE = /^[a-zA-Z0-9_]{1,32}$/;
-const MAX_MEMO_BYTES = 256;
-
 /** Returns `true` for a valid account (`G…`) or contract (`C…`) address. */
 export function isValidAddress(value: unknown): value is string {
   return (
@@ -43,22 +40,6 @@ export function assertContractId(value: unknown, field: string): asserts value i
   }
 }
 
-export function assertSymbol(value: unknown, field: string): asserts value is string {
-  if (typeof value !== "string" || !SYMBOL_RE.test(value)) {
-    throw new ValidationError(`${field} must match [a-zA-Z0-9_]{1,32}, got ${show(value)}`);
-  }
-}
-
-export function assertMemo(value: unknown, field: string): asserts value is string {
-  if (typeof value !== "string") {
-    throw new ValidationError(`${field} must be a string`);
-  }
-  const bytes = new TextEncoder().encode(value).length;
-  if (bytes > MAX_MEMO_BYTES) {
-    throw new ValidationError(`${field} must be at most ${MAX_MEMO_BYTES} bytes, got ${bytes}`);
-  }
-}
-
 export function assertI128(
   value: unknown,
   field: string,
@@ -84,6 +65,12 @@ export function assertU64(value: unknown, field: string): asserts value is bigin
 export function assertU32(value: unknown, field: string): asserts value is number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > U32_MAX) {
     throw new ValidationError(`${field} must be an integer in u32 range, got ${show(value)}`);
+  }
+}
+
+export function assertBool(value: unknown, field: string): asserts value is boolean {
+  if (typeof value !== "boolean") {
+    throw new ValidationError(`${field} must be a boolean, got ${show(value)}`);
   }
 }
 

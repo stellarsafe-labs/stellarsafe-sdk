@@ -1,61 +1,64 @@
 /**
  * Decoding of StellarSafe contract events.
  *
- * Every StellarSafe event's first topic is the symbol `"stellarsafe"` and its
- * second topic is the event name. See `docs/CONTRACT_INTERFACE.md`.
+ * An event's first topic is its name, such as `proposal_created`. Nothing in
+ * an event proves which contract emitted it, so always filter by contract id;
+ * `StellarSafeClient.getEvents` and transaction results do.
  *
  * @module
  */
 import type { xdr } from "@stellar/stellar-sdk";
-import { dec, decodeRole, enc } from "./codec.js";
+import {
+  dec,
+  decodeAction,
+  decodeAssetPolicy,
+  decodeBudgetInit,
+  decodeConfig,
+  decodeMembers,
+  enc,
+} from "./codec.js";
 import { DecodeError } from "./errors.js";
-import type { Address, Role } from "./types.js";
-
-/** First topic of every StellarSafe event. */
-export const EVENT_NAMESPACE = "stellarsafe";
-
-/** All event names emitted by the contract. */
-export const EVENT_TYPES = [
-  "initialized",
-  "member_added",
-  "member_removed",
-  "policy_updated",
-  "proposed",
-  "approved",
-  "approval_revoked",
-  "executed",
-  "cancelled",
-] as const;
-
-export type StellarSafeEventType = (typeof EVENT_TYPES)[number];
+import type { Action, Address, AssetPolicy, BudgetInit, Config, Member, Payment } from "./types.js";
 
 /** Payloads keyed by event type. */
 export interface EventPayloads {
-  initialized: { name: string; admin: Address; policyVersion: number };
-  member_added: { member: Address; role: Role };
-  member_removed: { member: Address };
-  policy_updated: { version: number };
-  proposed: {
+  /** The full starting state, emitted once by the constructor. */
+  treasury_initialized: {
+    config: Config;
+    members: Member[];
+    assetPolicies: { token: Address; policy: AssetPolicy }[];
+    /** In the order applied: for a repeated (department, token) pair the last entry wins. */
+    budgets: BudgetInit[];
+    allowlist: Address[];
+  };
+  proposal_created: {
     proposalId: bigint;
     proposer: Address;
-    token: Address;
-    recipient: Address;
-    amount: bigint;
-    department: string;
+    action: Action;
     expiresAt: bigint;
+    configVersion: number;
+    metadataHash: string | undefined;
   };
-  approved: { proposalId: bigint; approver: Address; approvals: number };
-  approval_revoked: { proposalId: bigint; approver: Address; approvals: number };
-  executed: {
-    proposalId: bigint;
-    executor: Address;
-    token: Address;
-    recipient: Address;
-    amount: bigint;
-    department: string;
-  };
-  cancelled: { proposalId: bigint; by: Address };
+  /** `approvals` is the number that count after this one. */
+  proposal_approved: { proposalId: bigint; approver: Address; approvals: number };
+  /** A timelocked proposal got its approvals and can execute at `readyAt`. */
+  proposal_ready: { proposalId: bigint; readyAt: bigint };
+  approval_revoked: { proposalId: bigint; approver: Address };
+  proposal_cancelled: { proposalId: bigint; by: Address };
+  proposal_executed: { proposalId: bigint; executor: Address };
+  /** `windowSpent` is the department's total in `window`, including this payment. */
+  payment_executed: Payment & { proposalId: bigint; window: bigint; windowSpent: bigint };
+  /** A governance action was executed; `version` is the new `Config.version`. */
+  config_updated: { proposalId: bigint; version: number; action: Action };
+  paused: { by: Address };
+  /** Only trust deposits of tokens you recognise: any contract can pose as a token. */
+  deposited: { token: Address; from: Address; amount: bigint };
+  /** A closed proposal was deleted from storage. */
+  proposal_pruned: { proposalId: bigint };
+  storage_migrated: { from: number; to: number };
 }
+
+export type StellarSafeEventType = keyof EventPayloads;
 
 /** Where and when an event was emitted. Present for events fetched from RPC. */
 export interface EventMeta {
@@ -82,112 +85,125 @@ export interface RawEvent {
   readonly value: xdr.ScVal;
 }
 
-type Decoder<K extends StellarSafeEventType> = (
-  topics: readonly xdr.ScVal[],
-  value: xdr.ScVal,
-) => EventPayloads[K];
+/** Reads topics (by position after the name) and data fields of one event. */
+class EventReader {
+  constructor(
+    private readonly type: string,
+    private readonly raw: RawEvent,
+  ) {}
 
-function topic(topics: readonly xdr.ScVal[], index: number, type: string): xdr.ScVal {
-  const t = topics[index];
-  if (t === undefined) {
-    throw new DecodeError(`event ${type}: missing topic ${index}`);
+  topic<T>(index: number, decode: (v: xdr.ScVal, path: string) => T): T {
+    const t = this.raw.topics[index];
+    if (t === undefined) throw new DecodeError(`event ${this.type}: missing topic ${index}`);
+    return decode(t, `${this.type}.topics[${index}]`);
   }
-  return t;
+
+  get data() {
+    return dec.struct(this.raw.value, `${this.type}.data`);
+  }
+
+  get proposalId(): bigint {
+    return this.topic(1, dec.u64);
+  }
 }
 
-const DECODERS: { [K in StellarSafeEventType]: Decoder<K> } = {
-  initialized: (_t, v) => {
-    const s = dec.struct(v, "initialized.data");
-    return {
-      name: s.field("name", dec.string),
-      admin: s.field("admin", dec.address),
-      policyVersion: s.field("policy_version", dec.u32),
-    };
-  },
-  member_added: (t, v) => ({
-    member: dec.address(topic(t, 2, "member_added"), "member_added.topics[2]"),
-    role: decodeRole(v, "member_added.data"),
+const DECODERS: { [K in StellarSafeEventType]: (e: EventReader) => EventPayloads[K] } = {
+  treasury_initialized: ({ data }) => ({
+    config: data.field("config", decodeConfig),
+    members: data.field("members", decodeMembers),
+    assetPolicies: data.field("asset_policies", (v, p) =>
+      dec.addressMap(v, p, (token, policy, at) => ({
+        token,
+        policy: decodeAssetPolicy(policy, at),
+      })),
+    ),
+    budgets: data.field("budgets", (v, p) => dec.vec(v, p, decodeBudgetInit)),
+    allowlist: data.field("allowlist", (v, p) => dec.vec(v, p, dec.address)),
   }),
-  member_removed: (t) => ({
-    member: dec.address(topic(t, 2, "member_removed"), "member_removed.topics[2]"),
+  proposal_created: (e) => {
+    const { data } = e;
+    return {
+      proposalId: e.proposalId,
+      proposer: e.topic(2, dec.address),
+      action: data.field("action", decodeAction),
+      expiresAt: data.field("expires_at", dec.u64),
+      configVersion: data.field("config_version", dec.u32),
+      metadataHash: data.optional("metadata_hash", dec.hash),
+    };
+  },
+  proposal_approved: (e) => ({
+    proposalId: e.proposalId,
+    approver: e.topic(2, dec.address),
+    approvals: e.data.field("approvals", dec.u32),
   }),
-  policy_updated: (_t, v) => ({ version: dec.u32(v, "policy_updated.data") }),
-  proposed: (t, v) => {
-    const s = dec.struct(v, "proposed.data");
+  proposal_ready: (e) => ({
+    proposalId: e.proposalId,
+    readyAt: e.data.field("ready_at", dec.u64),
+  }),
+  approval_revoked: (e) => ({ proposalId: e.proposalId, approver: e.topic(2, dec.address) }),
+  proposal_cancelled: (e) => ({
+    proposalId: e.proposalId,
+    by: e.data.field("by", dec.address),
+  }),
+  proposal_executed: (e) => ({
+    proposalId: e.proposalId,
+    executor: e.data.field("executor", dec.address),
+  }),
+  payment_executed: (e) => {
+    const { data } = e;
     return {
-      proposalId: dec.u64(topic(t, 2, "proposed"), "proposed.topics[2]"),
-      proposer: s.field("proposer", dec.address),
-      token: s.field("token", dec.address),
-      recipient: s.field("recipient", dec.address),
-      amount: s.field("amount", dec.i128),
-      department: s.field("department", dec.symbol),
-      expiresAt: s.field("expires_at", dec.u64),
+      proposalId: e.proposalId,
+      token: e.topic(2, dec.address),
+      to: data.field("to", dec.address),
+      amount: data.field("amount", dec.i128),
+      department: data.field("department", dec.u32),
+      window: data.field("window", dec.u64),
+      windowSpent: data.field("window_spent", dec.i128),
     };
   },
-  approved: (t, v) => {
-    const s = dec.struct(v, "approved.data");
+  config_updated: (e) => {
+    const { data } = e;
     return {
-      proposalId: dec.u64(topic(t, 2, "approved"), "approved.topics[2]"),
-      approver: s.field("approver", dec.address),
-      approvals: s.field("approvals", dec.u32),
+      proposalId: e.proposalId,
+      version: data.field("version", dec.u32),
+      action: data.field("action", decodeAction),
     };
   },
-  approval_revoked: (t, v) => {
-    const s = dec.struct(v, "approval_revoked.data");
-    return {
-      proposalId: dec.u64(topic(t, 2, "approval_revoked"), "approval_revoked.topics[2]"),
-      approver: s.field("approver", dec.address),
-      approvals: s.field("approvals", dec.u32),
-    };
-  },
-  executed: (t, v) => {
-    const s = dec.struct(v, "executed.data");
-    return {
-      proposalId: dec.u64(topic(t, 2, "executed"), "executed.topics[2]"),
-      executor: s.field("executor", dec.address),
-      token: s.field("token", dec.address),
-      recipient: s.field("recipient", dec.address),
-      amount: s.field("amount", dec.i128),
-      department: s.field("department", dec.symbol),
-    };
-  },
-  cancelled: (t, v) => {
-    const s = dec.struct(v, "cancelled.data");
-    return {
-      proposalId: dec.u64(topic(t, 2, "cancelled"), "cancelled.topics[2]"),
-      by: s.field("by", dec.address),
-    };
-  },
+  paused: (e) => ({ by: e.data.field("by", dec.address) }),
+  deposited: (e) => ({
+    token: e.topic(1, dec.address),
+    from: e.topic(2, dec.address),
+    amount: e.data.field("amount", dec.i128),
+  }),
+  proposal_pruned: (e) => ({ proposalId: e.proposalId }),
+  storage_migrated: ({ data }) => ({
+    from: data.field("from", dec.u32),
+    to: data.field("to", dec.u32),
+  }),
 };
 
-function isEventType(name: string): name is StellarSafeEventType {
-  return (EVENT_TYPES as readonly string[]).includes(name);
-}
+/** All event names emitted by the contract. */
+export const EVENT_TYPES = Object.freeze(Object.keys(DECODERS)) as readonly StellarSafeEventType[];
 
 /**
- * Decode a raw contract event.
+ * Decode a raw contract event. Check that a treasury emitted it first.
  *
- * @returns the decoded event, or `undefined` if the event is not a StellarSafe
- *   event or is a StellarSafe event type unknown to this SDK version (so
- *   indexers keep working when the contract adds new events).
- * @throws {DecodeError} if a known StellarSafe event has a malformed payload.
+ * @returns the decoded event, or `undefined` if its name is unknown to this
+ *   SDK version (so indexers keep working when the contract adds new events).
+ * @throws {DecodeError} if a known event has a malformed payload.
  */
 export function decodeEvent(raw: RawEvent): StellarSafeEvent | undefined {
-  const [ns, name] = raw.topics;
-  if (ns?.type !== "scvSymbol" || ns.sym.toString() !== EVENT_NAMESPACE) return undefined;
+  const [name] = raw.topics;
   if (name?.type !== "scvSymbol") return undefined;
   const type = name.sym.toString();
-  if (!isEventType(type)) return undefined;
-  const data = DECODERS[type](raw.topics, raw.value);
+  if (!Object.hasOwn(DECODERS, type)) return undefined;
+  const data = DECODERS[type as StellarSafeEventType](new EventReader(type, raw));
   return { type, data } as StellarSafeEvent;
 }
 
-/** Build the RPC topic filter (base64 XDR segments) matching StellarSafe events. */
+/** Build the RPC topic filter (base64 XDR segments) for some event types. Default: all events. */
 export function eventTopicFilter(types?: readonly StellarSafeEventType[]): string[][] {
-  const ns = enc.symbol(EVENT_NAMESPACE).toXdr("base64");
-  if (!types || types.length === 0) {
-    // "**" matches zero or more trailing topics.
-    return [[ns, "**"]];
-  }
-  return types.map((type) => [ns, enc.symbol(type).toXdr("base64"), "**"]);
+  // "**" matches zero or more trailing topics.
+  if (!types || types.length === 0) return [["**"]];
+  return types.map((type) => [enc.symbol(type).toXdr("base64"), "**"]);
 }
