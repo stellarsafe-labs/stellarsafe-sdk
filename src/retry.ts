@@ -79,10 +79,10 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
 
 /**
  * Run `fn`, retrying transient failures with exponential backoff and full jitter.
- * Non-transient errors are rethrown immediately.
+ * Pass the one-based attempt number to `fn`. Non-transient errors are rethrown immediately.
  */
 export async function withRetry<T>(
-  fn: () => Promise<T>,
+  fn: (attempt: number) => Promise<T>,
   options: RetryOptions = {},
   signal?: AbortSignal,
 ): Promise<T> {
@@ -92,7 +92,7 @@ export async function withRetry<T>(
   for (let attempt = 0; ; attempt++) {
     throwIfAborted(signal);
     try {
-      return await fn();
+      return await fn(attempt + 1);
     } catch (err) {
       if (attempt >= retries || !isTransientError(err)) throw err;
       const ceiling = Math.min(max, base * 2 ** attempt);

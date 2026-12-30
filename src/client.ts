@@ -19,6 +19,7 @@ import { type RetryOptions, sleep } from "./retry.js";
 import {
   type PreparedTransaction,
   type PrepareOptions,
+  type RpcCallInfo,
   type RpcClient,
   TransactionPipeline,
 } from "./transaction.js";
@@ -44,6 +45,12 @@ export interface StellarSafeClientOptions {
   readonly timeoutMs?: number;
   /** Retry policy for transient RPC failures. */
   readonly retry?: RetryOptions;
+  /**
+   * Called after each SDK RPC attempt, including retries. Only the metadata in
+   * {@link RpcCallInfo} is shared. Hook failures are ignored, and the SDK does
+   * not wait for promises returned by the hook.
+   */
+  readonly onRpcCall?: (info: RpcCallInfo) => void;
   /**
    * Use this RPC client instead of creating one from `rpcUrl`. Useful for
    * sharing a connection, custom transports and testing.
@@ -180,6 +187,7 @@ export class StellarSafeClient {
       rpc: this.rpc,
       networkPassphrase: passphrase,
       retry: options.retry ?? {},
+      onRpcCall: options.onRpcCall,
     });
   }
 

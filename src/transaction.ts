@@ -43,6 +43,18 @@ export type RpcClient = Pick<
   | "getNetwork"
 >;
 
+/** Metadata for a single RPC attempt made by the SDK. */
+export interface RpcCallInfo {
+  /** Method invoked on the RPC client. */
+  readonly method: keyof RpcClient;
+  /** Elapsed milliseconds for this attempt alone, excluding retry delays. */
+  readonly durationMs: number;
+  /** Starts at 1 for each RPC call and increases on each transport retry. */
+  readonly attempt: number;
+  /** Present only when the RPC method throws or rejects. Raw errors can contain secrets. */
+  readonly error?: "RPC_ERROR";
+}
+
 /**
  * Placeholder source for read-only simulations. Simulation does not check
  * the source account, so reads need no funded account.
@@ -120,6 +132,15 @@ interface PipelineConfig {
   readonly rpc: RpcClient;
   readonly networkPassphrase: string;
   readonly retry: RetryOptions;
+  readonly onRpcCall: ((info: RpcCallInfo) => void) | undefined;
+}
+
+async function notifyRpcCall(hook: (info: RpcCallInfo) => void, info: RpcCallInfo): Promise<void> {
+  try {
+    await hook(info);
+  } catch {
+    // A throwing or rejecting observer must not affect the RPC result or retry policy.
+  }
 }
 
 /** @internal */
@@ -141,15 +162,34 @@ export class TransactionPipeline {
 
   /** Run an RPC call with retries, wrapping unknown failures in {@link RpcError}. */
   async call<T>(
-    label: string,
+    method: keyof RpcClient,
     fn: (rpc: RpcClient) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    const { rpc, retry, onRpcCall } = this.config;
+    const invoke = () => fn(rpc);
     try {
-      return await withRetry(() => fn(this.config.rpc), this.config.retry, signal);
+      if (!onRpcCall) return await withRetry(invoke, retry, signal);
+      return await withRetry(
+        async (attempt) => {
+          const start = performance.now();
+          let result: T;
+          try {
+            result = await invoke();
+          } catch (err) {
+            const durationMs = performance.now() - start;
+            void notifyRpcCall(onRpcCall, { method, durationMs, attempt, error: "RPC_ERROR" });
+            throw err;
+          }
+          void notifyRpcCall(onRpcCall, { method, durationMs: performance.now() - start, attempt });
+          return result;
+        },
+        retry,
+        signal,
+      );
     } catch (err) {
       if (err instanceof StellarSafeError) throw err;
-      throw new RpcError(`RPC ${label} failed: ${describe(err)}`, { cause: err });
+      throw new RpcError(`RPC ${method} failed: ${describe(err)}`, { cause: err });
     }
   }
 

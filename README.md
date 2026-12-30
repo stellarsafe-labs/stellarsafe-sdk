@@ -576,6 +576,9 @@ new StellarSafeClient({
   headers: { Authorization: "Bearer …" },
   timeoutMs: 30_000,
   retry: { retries: 3, baseDelayMs: 250, maxDelayMs: 5_000 },
+  onRpcCall({ method, durationMs, attempt, error }) {
+    console.info(method, { durationMs, attempt, outcome: error ?? "ok" });
+  },
   allowHttp: false, // only for local development
   rpc: myRpcServer, // bring your own rpc.Server (or a test double)
 });
@@ -591,6 +594,13 @@ backend), pass the ledger explicitly: `safe.getProposal(id, { minLedger })`.
 Transient RPC failures (network errors, 429, 5xx) are retried with
 exponential backoff and jitter. Before the first write the client checks the
 RPC server's network passphrase matches its configuration.
+
+The optional `onRpcCall` hook runs after each RPC attempt the SDK makes.
+`attempt` starts at 1 for each call and increases on each retry. `durationMs`
+measures just that attempt, excluding backoff. If the RPC method throws or
+rejects, `error` is `"RPC_ERROR"`. The hook never receives raw errors, request
+or response data, headers, or signed envelopes. The SDK ignores exceptions
+and rejected promises from the hook and does not wait for it to finish.
 
 All network methods accept an `AbortSignal`.
 

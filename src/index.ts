@@ -95,6 +95,7 @@ export type {
   FeeEstimate,
   PrepareOptions,
   ReadConsistency,
+  RpcCallInfo,
   RpcClient,
   SubmitOptions,
   TransactionResult,

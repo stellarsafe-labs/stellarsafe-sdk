@@ -1,10 +1,11 @@
 import { Networks, rpc as stellarRpc, xdr } from "@stellar/stellar-sdk";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { enc } from "../../src/codec.js";
 import {
   encodeInitConfig,
   keypairSigner,
   NETWORKS,
+  type RpcCallInfo,
   StellarSafeClient,
   StellarSafeError,
 } from "../../src/index.js";
@@ -98,6 +99,92 @@ describe("network helpers", () => {
     await c.verifyNetwork();
     await c.verifyNetwork();
     expect(calls).toBe(2);
+  });
+});
+
+describe("onRpcCall", () => {
+  it("times each attempt separately and resets the count for a new call", async () => {
+    vi.useFakeTimers();
+    try {
+      const rpc = fakeRpc();
+      const getLedger = rpc.getLatestLedger;
+      let calls = 0;
+      rpc.getLatestLedger = async () => {
+        vi.advanceTimersByTime(++calls * 10);
+        if (calls < 3) throw { status: 503 };
+        return getLedger();
+      };
+      const events: RpcCallInfo[] = [];
+      const client = new StellarSafeClient({
+        network: "testnet",
+        rpc,
+        retry: { retries: 2 },
+        onRpcCall: (info) => events.push(info),
+      });
+
+      const pending = client.getLedgerTime();
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toMatchObject({ sequence: 1000 });
+      await client.getLedgerTime();
+      expect(events).toStrictEqual([
+        { method: "getLatestLedger", attempt: 1, durationMs: 10, error: "RPC_ERROR" },
+        { method: "getLatestLedger", attempt: 2, durationMs: 20, error: "RPC_ERROR" },
+        { method: "getLatestLedger", attempt: 3, durationMs: 30 },
+        { method: "getLatestLedger", attempt: 1, durationMs: 40 },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps headers, signed envelopes and raw errors out of the hook", async () => {
+    const rpc = fakeRpc({ handlers: { approve: () => enc.u32(1) } });
+    const headers = { Authorization: "Bearer test-only" };
+    const failure = new Error(headers.Authorization);
+    rpc.sendTransaction = async (tx) => {
+      throw Object.assign(failure, { headers, envelope: tx.toXDR() });
+    };
+    const events: RpcCallInfo[] = [];
+    const client = new StellarSafeClient({
+      network: "testnet",
+      rpc,
+      headers,
+      onRpcCall(info) {
+        events.push(info);
+        throw new Error("logger unavailable");
+      },
+    });
+    const tx = await client.treasury(TREASURY_ID).approve({
+      approver: APPROVER.publicKey(),
+      proposalId: 0n,
+    });
+    await expect(tx.signAndSubmit(keypairSigner(APPROVER))).rejects.toMatchObject({
+      code: "RPC_ERROR",
+      cause: failure,
+    });
+    const durationMs = expect.any(Number);
+    expect(events).toStrictEqual([
+      { method: "getNetwork", attempt: 1, durationMs },
+      { method: "getAccount", attempt: 1, durationMs },
+      { method: "simulateTransaction", attempt: 1, durationMs },
+      { method: "sendTransaction", attempt: 1, durationMs, error: "RPC_ERROR" },
+    ]);
+  });
+
+  it("ignores rejected hooks and skips cached or already aborted calls", async () => {
+    const onRpcCall = vi.fn().mockRejectedValue(new Error("logger unavailable"));
+    const client = new StellarSafeClient({ network: "testnet", rpc: fakeRpc(), onRpcCall });
+    await client.verifyNetwork();
+    await client.verifyNetwork();
+    await expect(client.getLedgerTime({ signal: AbortSignal.abort() })).rejects.toMatchObject({
+      code: "ABORTED",
+    });
+    expect(onRpcCall).toHaveBeenCalledTimes(1);
+    expect(onRpcCall).toHaveBeenCalledWith({
+      method: "getNetwork",
+      attempt: 1,
+      durationMs: expect.any(Number),
+    });
   });
 });
 
