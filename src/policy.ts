@@ -247,20 +247,34 @@ export interface CheckExecutionContext {
   readonly members: readonly Member[];
   /** From `getIndependentExecutor`. */
   readonly independentExecutor: boolean;
+  /** Treasury balance in the payment token's smallest unit. Omit if unknown. */
+  readonly balance?: bigint | undefined;
 }
+
+/** A treasury rule blocking execution or a payment shortfall detected by the SDK. */
+export type ExecutionBlocker =
+  | { readonly code: ContractErrorName | undefined; readonly message: string }
+  | {
+      /** SDK-only code for a payment the treasury cannot cover. */
+      readonly code: "InsufficientBalance";
+      /** Amount still needed in the payment token's smallest unit. */
+      readonly shortfall: bigint;
+      readonly message: string;
+    };
 
 /**
  * What stops `executor` from executing a proposal now, or `undefined` if
- * nothing known does. Unlike `state.blockedBy` this includes the executor's
- * role and the independent-executor rule. It does not cover the outcome of
- * governance actions or the treasury's token balance: prepare `execute` for
- * a definitive answer.
+ * nothing known does. Checks the executor's role, the independent-executor
+ * rule and `state.blockedBy` before comparing the optional `balance` with
+ * the payment amount. Governance actions ignore the balance.
+ *
+ * This check is advisory. Prepare `execute` to simulate the full action.
  */
 export function checkExecution(
   proposal: Proposal,
   executor: Address,
-  { state, members, independentExecutor }: CheckExecutionContext,
-): { readonly code: ContractErrorName | undefined; readonly message: string } | undefined {
+  { state, members, independentExecutor, balance }: CheckExecutionContext,
+): ExecutionBlocker | undefined {
   const violation = (code: ContractErrorName): PolicyViolation => ({
     code,
     message: CONTRACT_ERROR_DESCRIPTIONS[code],
@@ -274,7 +288,16 @@ export function checkExecution(
     return violation("ExecutorApproved");
   }
   const { blockedBy } = state;
-  return blockedBy && { code: blockedBy.name, message: blockedBy.message };
+  if (blockedBy) return { code: blockedBy.name, message: blockedBy.message };
+  const { action } = proposal;
+  if (action.type === "Payment" && balance !== undefined && balance < action.amount) {
+    return {
+      code: "InsufficientBalance",
+      shortfall: action.amount - balance,
+      message: `The treasury holds ${balance} of the ${action.amount} needed for this payment.`,
+    };
+  }
+  return undefined;
 }
 
 function holds(members: readonly Member[], address: Address, role: RoleName): boolean {

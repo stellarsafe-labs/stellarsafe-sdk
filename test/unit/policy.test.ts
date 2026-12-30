@@ -232,6 +232,45 @@ describe("who can act on a proposal", () => {
       "ProposalNotPending",
     );
   });
+
+  describe("checkExecution with a payment balance", () => {
+    const proposal = makeProposal({ action: { type: "Payment", ...payment } });
+    const context = { state: state(), members: MEMBERS, independentExecutor: false };
+
+    it("accepts the exact payment amount", () => {
+      expect(
+        checkExecution(proposal, executor, { ...context, balance: payment.amount }),
+      ).toBeUndefined();
+    });
+
+    it.each([0n, payment.amount - 1n])("reports the shortfall for a balance of %s", (balance) => {
+      expect(checkExecution(proposal, executor, { ...context, balance })).toMatchObject({
+        code: "InsufficientBalance",
+        shortfall: payment.amount - balance,
+      });
+    });
+
+    it("skips the check when the balance is missing or unreadable", () => {
+      expect(checkExecution(proposal, executor, context)).toBeUndefined();
+      expect(
+        checkExecution(proposal, executor, { ...context, balance: undefined }),
+      ).toBeUndefined();
+    });
+
+    it("ignores the balance for governance actions", () => {
+      const governance = makeProposal({ action: { type: "Unpause" } });
+      expect(checkExecution(governance, executor, { ...context, balance: 0n })).toBeUndefined();
+    });
+
+    it("reports a treasury error before a balance shortfall", () => {
+      const blockedBy = { code: 406, name: "Paused", message: "Payments are paused." } as const;
+      const ctx = { ...context, state: state({ blockedBy }), balance: 0n };
+      expect(checkExecution(proposal, executor, ctx)).toEqual({
+        code: blockedBy.name,
+        message: blockedBy.message,
+      });
+    });
+  });
 });
 
 describe("validateAssetPolicy", () => {

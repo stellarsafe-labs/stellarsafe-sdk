@@ -159,7 +159,8 @@ state.readyAt; // when the timelock ends, if there is one
 state.blockedBy; // { code: 405, name: "BudgetExceeded", message: "…" } | undefined
 ```
 
-It does not know who will execute. [`checkExecution`](#policy-helpers) adds that.
+[`checkExecution`](#policy-helpers) also checks who will execute and, if you
+supply the treasury's token balance, whether it can cover the payment.
 
 ### Token balances
 
@@ -456,12 +457,29 @@ const proposal = await safe.getProposal(12n);
 const state = await safe.getProposalState(12n);
 canApprove(proposal, state, members, me);
 canCancel(proposal, members, me);
-checkExecution(proposal, me, { state, members, independentExecutor }); // undefined = nothing known
+
+const { action } = proposal;
+const balance =
+  action.type === "Payment"
+    ? (await safe.getBalances({ tokens: [action.token] }))[0]?.balance
+    : undefined;
+const blocker = checkExecution(proposal, me, { state, members, independentExecutor, balance });
+if (blocker?.code === "InsufficientBalance") {
+  console.log("Additional token units needed", blocker.shortfall);
+} else if (blocker) {
+  console.log(blocker.message);
+}
 
 // When does the budget start again?
 const { closeTime } = await client.getLedgerTime();
 if (budget) budgetWindow(budget.period, closeTime).end; // Unix seconds, UTC calendar
 ```
+
+`checkExecution` returns `undefined` when it finds no blocker. Treasury errors
+take precedence. For payments, the SDK reports `InsufficientBalance` only when
+the supplied balance is below the amount. This SDK-only code carries a
+`shortfall` in the token's smallest unit (`bigint`). Omit `balance` or pass
+`undefined` to skip this check, for example if the token read failed.
 
 Use **ledger time** (`getLedgerTime().closeTime`), not `Date.now()`.
 

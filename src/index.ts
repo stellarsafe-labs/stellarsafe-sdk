@@ -68,6 +68,7 @@ export type {
   BudgetWindow,
   CheckExecutionContext,
   CheckPaymentContext,
+  ExecutionBlocker,
   PolicyViolation,
 } from "./policy.js";
 export {
