@@ -6,7 +6,7 @@ export interface RetryOptions {
   readonly retries?: number;
   /** Delay before the first retry, in ms. Doubles each attempt (with jitter). Default 250. */
   readonly baseDelayMs?: number;
-  /** Upper bound on a single delay, in ms. Default 5000. */
+  /** Upper bound on each delay, including Retry-After, in ms. Default 5000. */
   readonly maxDelayMs?: number;
 }
 
@@ -77,8 +77,29 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortError(signal);
 }
 
+/** Read Retry-After from Fetch-style headers or a plain header object. */
+function retryAfterMs(err: unknown): number | undefined {
+  const e = err as { headers?: unknown; response?: { headers?: unknown } };
+  const headers = e.response?.headers ?? e.headers;
+  if (typeof headers !== "object" || headers === null) return undefined;
+
+  const raw: unknown =
+    "get" in headers && typeof headers.get === "function"
+      ? headers.get("retry-after")
+      : Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+  if (typeof raw !== "string" && typeof raw !== "number") return undefined;
+  const value = String(raw).trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+
+  // HTTP dates start with a weekday. Date.parse also accepts strings like "-1" as dates.
+  if (!/^[a-z]{3,9}[ ,]/i.test(value)) return undefined;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
 /**
- * Run `fn`, retrying transient failures with exponential backoff and full jitter.
+ * Retry transient failures using Retry-After when present and valid, otherwise
+ * use exponential backoff with full jitter.
  * Non-transient errors are rethrown immediately.
  */
 export async function withRetry<T>(
@@ -95,8 +116,12 @@ export async function withRetry<T>(
       return await fn();
     } catch (err) {
       if (attempt >= retries || !isTransientError(err)) throw err;
-      const ceiling = Math.min(max, base * 2 ** attempt);
-      await sleep(Math.random() * ceiling, signal);
+      const retryAfter = retryAfterMs(err);
+      const delay =
+        retryAfter === undefined
+          ? Math.random() * Math.min(max, base * 2 ** attempt)
+          : Math.min(max, retryAfter);
+      await sleep(delay, signal);
     }
   }
 }

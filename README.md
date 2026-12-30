@@ -588,9 +588,11 @@ the RPC has caught up to that ledger, and it never reuses an account sequence
 number a lagging node reports. For writes made elsewhere (another client, a
 backend), pass the ledger explicitly: `safe.getProposal(id, { minLedger })`.
 
-Transient RPC failures (network errors, 429, 5xx) are retried with
-exponential backoff and jitter. Before the first write the client checks the
-RPC server's network passphrase matches its configuration.
+For transient RPC failures (network errors, 429, 5xx), the client honors
+`Retry-After` in seconds or as an HTTP date, up to `retry.maxDelayMs` (default
+5,000 ms). If the header is missing or invalid, the client uses exponential
+backoff with jitter. Before the first write the client checks the RPC
+server's network passphrase matches its configuration.
 
 All network methods accept an `AbortSignal`.
 
